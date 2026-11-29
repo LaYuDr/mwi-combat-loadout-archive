@@ -8,7 +8,8 @@
   const css = "__SCENE_CSS__";
   let mounted = null, context = null, rows = [], selectedId = null, busy = false, undo = null, confirmation = null;
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
-  const markers = new Map(), pickerGuides = new Map(), scrolledPickers = new WeakMap();
+  const markers = new Map(), pickerGuides = new Map();
+  let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], activeTab = "scenes", diffOpen = false;
   let cachedDiffKey = "", cachedDiff = null, pickerFrame = 0;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
@@ -69,6 +70,7 @@
     comparingSetup?.removeAttribute("data-mwi-scene-comparing");
     comparingSetup = null;
     unresolved = [];
+    syncChoiceFilters(new Map());
     for (const node of pickerHighlights) node.removeAttribute("data-mwi-scene-target");
     pickerHighlights = [];
     for (const node of prefilledHighlights) node.removeAttribute("data-mwi-scene-prefilled");
@@ -335,18 +337,30 @@
     }
     return box;
   }
+  function syncChoiceFilters(next) {
+    for (const [list, choices] of filteredLists) {
+      if (!next.has(list)) list.removeAttribute("data-mwi-scene-filter");
+      for (const choice of choices) {
+        if (!next.get(list)?.includes(choice)) choice.removeAttribute("data-mwi-scene-choice");
+      }
+    }
+    for (const [list, choices] of next) {
+      for (const choice of choices) choice.setAttribute("data-mwi-scene-choice", "");
+      list.setAttribute("data-mwi-scene-filter", choices.length ? "matched" : "empty");
+    }
+    filteredLists = next;
+  }
+
   function syncPicker() {
-    let next = [], nextPrefilled = [], scrollTargets = [], guides = [];
+    let next = [], nextPrefilled = [], filters = new Map(), guides = [];
     const row = selected();
-    const hasOpen = pickerHighlights.length || prefilledHighlights.length || pickerGuides.size || document.querySelector(pickerSelector);
+    const hasOpen = filteredLists.size || pickerHighlights.length || prefilledHighlights.length || pickerGuides.size || document.querySelector(pickerSelector);
     if (mounted && context && row && !failure && hasOpen) {
       try {
-        const result = Adapter.pickerGuidance
-          ? Adapter.pickerGuidance(context, currentDiff(context, row))
-          : { targets: Adapter.pickerTargets(context, currentDiff(context, row)), prefilled: [], scrollTargets: [], guides: [] };
+        const result = Adapter.pickerGuidance(context, currentDiff(context, row));
         next = result.targets || [];
         nextPrefilled = result.prefilled || [];
-        scrollTargets = result.scrollTargets || [];
+        filters = result.filters;
         guides = result.guides || [];
       } catch (_) { /* Unknown picker: retain the slot guide. */ }
     }
@@ -372,17 +386,11 @@
       else guide.host.prepend(node);
       pickerGuides.set(guide.host, { node, key: guide.key });
     }
-    for (const item of scrollTargets) {
-      if (!item?.container || !item.node || !item.node.isConnected) continue;
-      if (scrolledPickers.get(item.container) === item.key) continue;
-      scrolledPickers.set(item.container, item.key);
-      try { item.node.scrollIntoView({ block: "nearest", inline: "nearest" }); }
-      catch (_) { /* Ignore non-scrollable containers. */ }
-    }
+    syncChoiceFilters(filters);
   }
   function schedulePickerSync() {
     if (pickerFrame || !mounted || !context || !selected() || failure) return;
-    if (!pickerHighlights.length && !prefilledHighlights.length && !pickerGuides.size && !document.querySelector(pickerSelector)) return;
+    if (!filteredLists.size && !pickerHighlights.length && !prefilledHighlights.length && !pickerGuides.size && !document.querySelector(pickerSelector)) return;
     pickerFrame = requestAnimationFrame(() => {
       pickerFrame = 0;
       syncPicker();
@@ -1095,24 +1103,24 @@
   function syncTargets(changes) {
     const targets = new Set(), slotTargets = new Set(), groups = new Map();
     unresolved = [];
-    for (const [index, change] of changes.entries()) {
+    for (const change of changes) {
       const destination = Adapter.target(context, change);
       if (!destination) { unresolved.push(change); continue; }
       targets.add(destination);
+      destination.setAttribute("data-mwi-scene-change", change.kind);
       let slot = Adapter.target(context, { ...change, kind: change.kind.replace(/_trigger$/, "") });
       if (change.kind === "setting") slot = slot?.closest('[class*="LoadoutsPanel_metadata__"]') || slot;
       if (slot?.matches("label")) slot = slot.parentElement;
       if (!slot) continue;
       if (change.kind !== "setting") slotTargets.add(slot);
       const entries = groups.get(slot) || [];
-      entries.push({ change, index });
+      entries.push(change);
       groups.set(slot, entries);
     }
     for (const old of highlighted) if (!targets.has(old)) {
       old.removeAttribute("data-mwi-scene-change");
       old.removeAttribute("data-mwi-scene-pulse");
     }
-    for (const node of targets) node.setAttribute("data-mwi-scene-change", "");
     highlighted = [...targets];
     for (const old of highlightedSlots) if (!slotTargets.has(old)) old.removeAttribute("data-mwi-scene-slot-change");
     for (const node of slotTargets) node.setAttribute("data-mwi-scene-slot-change", "");
@@ -1124,7 +1132,7 @@
     for (const [slot, marker] of markers) if (!groups.has(slot) || !marker.host.isConnected) { marker.host.remove(); markers.delete(slot); }
     for (const [slot, entries] of groups) {
       let marker = markers.get(slot);
-      const key = Core.stable(entries.map(({ change, index }) => [index, change.label, Adapter.describe(context, change, change.to)]));
+      const key = Core.stable(entries.map(change => [change.label, Adapter.describe(context, change, change.to)]));
       if (!marker) {
         const host = el("span", null, { "data-mwi-scene-marker": "" }), shadow = host.attachShadow({ mode: "open" });
         const content = el("div", null, { class: "target-markers" });
@@ -1137,20 +1145,15 @@
       if (marker.key === key) continue;
       marker.key = key;
       marker.content.replaceChildren();
-      for (const { change, index } of entries) {
+      for (const change of entries) {
         const goal = Adapter.describe(context, change, change.to);
         if (change.kind.endsWith("_trigger")) {
-          const node = button(change.to.length ? `条件 ${change.to.length} 项` : "无附加条件", () => {
-            setTab("scenes");
-            setDiffOpen(true);
-            const item = mounted.list.children[index];
-            item?.querySelector("details")?.setAttribute("open", "");
-            item?.focus({ preventScroll: true });
-            item?.scrollIntoView({ block: "center", behavior: "instant" });
-          }, { class: "target-condition", "aria-label": `${change.label}：${goal}` });
+          const node = el("span", change.to.length ? `条件 ${change.to.length} 项` : "无附加条件", {
+            class: "target-condition", title: goal
+          });
           marker.content.append(node);
         } else {
-          marker.content.append(el("span", `→ ${goal}`, { class: "target-value", "aria-label": `${change.label}目标：${goal}` }));
+          marker.content.append(el("span", `→ ${goal}`, { class: change.kind === "ability" ? "target-value target-ability" : "target-value", "aria-label": `${change.label}目标：${goal}` }));
         }
       }
     }
@@ -1410,10 +1413,12 @@
       '[data-mwi-scene-slot-change]:not([data-mwi-scene-change]) { position: relative; z-index: 1; outline: 1.5px dashed rgba(255, 190, 79, 0.82) !important; outline-offset: 0 !important; border-radius: 6px !important; background: rgba(255, 190, 79, 0.08) !important; }',
       '[data-mwi-scene-change] { position: relative; z-index: 2; outline: 2px solid #ffbe4f !important; outline-offset: 0 !important; border-radius: 6px !important; background: rgba(255, 190, 79, 0.16) !important; box-shadow: 0 0 0 1px rgba(255, 190, 79, 0.48), 0 0 12px rgba(255, 190, 79, 0.36), inset 0 0 10px rgba(255, 190, 79, 0.15) !important; }',
       '[data-mwi-scene-change] [class*="Item_itemContainer__"], [data-mwi-scene-change] [class*="Ability_ability__"] { box-shadow: inset 0 0 0 2px rgba(255, 210, 122, 0.88) !important; }',
+      '[data-mwi-scene-change="ability"] [class*="AbilitySlot_abilityContainer__"] { outline: 3px solid #ffd06a !important; outline-offset: -3px; }',
+      '[data-mwi-scene-change$="_trigger"][class*="CombatTriggersSetting_settingButton__"] { background: #193e63 !important; color: #eff8ff !important; outline: 3px solid #94d4ff !important; box-shadow: none !important; }',
       '[data-mwi-scene-target] { position: relative; z-index: 2; outline: 3px solid #70b7ff !important; outline-offset: -3px !important; border-radius: 6px !important; background: rgba(112, 183, 255, 0.2) !important; box-shadow: inset 0 0 0 5px #171822, 0 0 0 2px rgba(112, 183, 255, 0.6), 0 0 14px rgba(112, 183, 255, 0.6) !important; }',
-      '[class*="CombatTriggersSetting_combatTriggersEditMenu__"] [data-mwi-scene-target] { outline: 2px solid #70b7ff !important; outline-offset: -1px !important; background: rgba(112, 183, 255, 0.22) !important; box-shadow: 0 0 0 1px rgba(112, 183, 255, 0.55), 0 0 10px rgba(112, 183, 255, 0.45) !important; }',
-      'li[data-mwi-scene-target], [role="option"][data-mwi-scene-target] { outline: 2px solid #70b7ff !important; outline-offset: -2px !important; background: #1f4fd6 !important; color: #ffffff !important; font-weight: 600 !important; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24), 0 0 10px rgba(31, 79, 214, 0.45) !important; }',
-      'li[data-mwi-scene-target]:hover, [role="option"][data-mwi-scene-target]:hover { background: #2558e8 !important; color: #ffffff !important; }',
+      '[class*="CombatTriggersSetting_combatTriggersEditMenu__"] [data-mwi-scene-target] { outline: 3px solid #94d4ff !important; outline-offset: 0 !important; background: #183e67 !important; box-shadow: inset 0 0 0 2px #112238 !important; }',
+      '[data-mwi-scene-filter] > :not([data-mwi-scene-choice]) { display: none !important; }',
+      '[data-mwi-scene-filter="empty"]::before { content: "当前列表没有目标选项"; grid-column: 1 / -1; padding: 6px; color: inherit; text-align: center; }',
       '[data-mwi-scene-prefilled] { position: relative; z-index: 2; outline: 2px solid #6ad89a !important; outline-offset: -1px !important; border-radius: 6px !important; background: rgba(106, 216, 154, 0.14) !important; box-shadow: 0 0 10px rgba(106, 216, 154, 0.34) !important; }',
       '[data-mwi-picker-guide], [data-mwi-trigger-guide] { margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; background: #141826; border: 1px solid rgba(112, 183, 255, 0.38); border-left: 3px solid #70b7ff; color: #eef0f8; font: 12px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; text-align: left; }',
       '[data-mwi-picker-guide][data-state="warn"], [data-mwi-trigger-guide][data-state="warn"] { border-color: rgba(242, 196, 109, 0.45); border-left-color: #f2c46d; color: #ffe3a8; }',

@@ -196,7 +196,7 @@
     return parts.join(" · ");
   }
   function findOptionByValue(listbox, targetValue) {
-    const options = [...listbox.querySelectorAll('[role="option"], li')].filter(visible);
+    const options = [...listbox.children].filter(node => node.matches('[role="option"], li'));
     for (const option of options) {
       if (option.dataset?.value === targetValue || option.getAttribute("data-value") === targetValue) return option;
       const fiber = hostFiber(option);
@@ -208,7 +208,7 @@
     }
     return null;
   }
-  function inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, scrollTargets, guides) {
+  function inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, filters, guides) {
     const menus = [...document.querySelectorAll('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]')].filter(visible);
     if (!menus.length) return;
     const listboxes = [...document.querySelectorAll('ul[role="listbox"]')].filter(visible);
@@ -339,8 +339,7 @@
       for (const listbox of listboxes) {
         let rowIdx = -1, field = null;
         if (openSelectTarget.row >= 0 && openSelectTarget.field &&
-            (!openSelectTarget.controls || listbox.id === openSelectTarget.controls ||
-              listbox.closest(`[id="${openSelectTarget.controls.replace(/"/g, '\\"')}"]`) || listboxes.length === 1)) {
+            openSelectTarget.controls?.split(/\s+/).some(id => id && (listbox.id === id || document.getElementById(id)?.contains(listbox)))) {
           rowIdx = openSelectTarget.row;
           field = openSelectTarget.field;
         } else {
@@ -360,13 +359,11 @@
             }
           }
         }
-        if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field]) {
+        if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field] &&
+            effectiveTriggers[rowIdx]?.[field] !== targetTriggers[rowIdx][field]) {
           const tgtVal = targetTriggers[rowIdx][field];
           const option = findOptionByValue(listbox, tgtVal);
-          if (option) {
-            targets.push(option);
-            scrollTargets.push({ container: listbox, node: option, key: `opt:${rowIdx}:${field}:${tgtVal}` });
-          }
+          filters.set(listbox, option ? [option] : []);
         }
       }
       guides.push({
@@ -381,20 +378,20 @@
     }
   }
   function pickerGuidance(ctx, changes) {
-    const targets = [], prefilled = [], scrollTargets = [], guides = [], matches = [];
+    const targets = [], prefilled = [], filters = new Map(), guides = [], matches = [];
     const desired = changes.filter(change => ["equipment", "ability", "food", "drink"].includes(change.kind));
     const lists = [...document.querySelectorAll('[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"]')].filter(visible);
     const hasTriggerMenus = Boolean(document.querySelector('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]'));
     if ((!desired.length || !lists.length) && !hasTriggerMenus) {
       lastPickerMatches = [];
-      return { targets, prefilled, scrollTargets, guides };
+      return { targets, prefilled, filters, guides };
     }
     // Host expandos may retain an alternate from before a popup opened or its
     // filter changed. Traverse only the committed tree of this card's setup.
     const resolved = resolveScope(ctx);
     if (!resolved) {
       lastPickerMatches = [];
-      return { targets, prefilled, scrollTargets, guides };
+      return { targets, prefilled, filters, guides };
     }
     const { scope, scopeFiber } = resolved;
     const changeKeys = new Set(desired.map(change => app.Core.stable(change)));
@@ -409,7 +406,9 @@
           if (prior.list === list && prior.scope === ctx.scope && prior.setup === scope && visible(scope) &&
               changeKeys.has(prior.changeKey) && prior.node.parentElement === list && visible(prior.node) &&
               prior.node.className === prior.className && prior.node.innerHTML === prior.html) {
-            targets.push(prior.node); matches.push(prior);
+            if (!filters.has(list)) filters.set(list, []);
+            filters.get(list).push(prior.node);
+            matches.push(prior);
           }
         }
         continue;
@@ -435,14 +434,13 @@
       if (matching.length !== 1) continue;
       const change = matching[0];
       const changeKey = app.Core.stable(change);
+      const choices = [];
       let matchedAny = false, blockedMatch = false;
       if (change.to === null) {
         for (const choice of list.children) {
-          if (!visible(choice)) continue;
           if (/removeButton/.test(choice.className)) {
             matchedAny = true;
-            targets.push(choice);
-            scrollTargets.push({ container: list, node: choice, key: changeKey });
+            choices.push(choice);
             matches.push({ node: choice, list, scope: ctx.scope, setup: scope,
               changeKey, className: choice.className, html: choice.innerHTML });
           }
@@ -472,7 +470,6 @@
         }
         const multi = list.children.length > 1;
         for (const choice of list.children) {
-          if (!visible(choice)) continue;
           const disabledChoice = /insufficient|requirementsNotMet/.test(choice.className);
           const entry = hosts.get(choice);
           let match = false;
@@ -496,15 +493,15 @@
             }
           }
           if (match) {
+            choices.push(choice);
             if (disabledChoice) { blockedMatch = true; continue; }
             matchedAny = true;
-            targets.push(choice);
-            scrollTargets.push({ container: list, node: choice, key: changeKey });
             matches.push({ node: choice, list, scope: ctx.scope, setup: scope,
               changeKey, className: choice.className, html: choice.innerHTML });
           }
         }
       }
+      filters.set(list, choices);
       const menuHost = list.closest('[class*="ItemSelector_menu__"], [class*="AbilitySlot_abilitySelector__"]');
       if (menuHost) {
         const goalLabel = change.to === null ? "清空槽位（点「移除」）" : describe(ctx, change, change.to);
@@ -520,11 +517,12 @@
       }
     }
     lastPickerMatches = matches;
-    if (hasTriggerMenus) inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, scrollTargets, guides);
-    return { targets, prefilled, scrollTargets, guides };
+    if (hasTriggerMenus) inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, filters, guides);
+    return { targets, prefilled, filters, guides };
   }
   function pickerTargets(ctx, changes) {
-    return pickerGuidance(ctx, changes).targets;
+    const { targets, filters } = pickerGuidance(ctx, changes);
+    return targets.concat(...filters.values());
   }
   function actionContexts() {
     const contexts = [];

@@ -847,7 +847,11 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     await virtualSection.getByRole("button", { name: "导入分享" }).click();
     await virtualSection.getByLabel("虚拟配装分享内容").fill(shareJson);
     await virtualSection.getByRole("button", { name: "导入为新配装" }).click();
-    await page.waitForFunction(() => document.querySelectorAll(".mwi-virtual-card").length === 4);
+    await virtualSection.getByRole("button", { name: "再次点击覆盖" }).waitFor();
+    assert.equal(await virtualSection.locator(".mwi-virtual-card").count(), 3);
+    await virtualSection.getByRole("button", { name: "再次点击覆盖" }).click();
+    await virtualSection.getByLabel("虚拟配装分享内容").waitFor({ state: "detached" });
+    assert.equal(await virtualSection.locator(".mwi-virtual-card").count(), 3);
 
     // Fix 6 + Keyboard UX: Overview search (Esc clears) and type filter work cleanly without overflow.
     const overviewSearch = page.getByLabel("搜索配装名称");
@@ -982,7 +986,7 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     await host.locator("#scene-import-text").fill(fallbackSoloPayload);
     assert.equal(await host.locator("#scene-import-name").inputValue(), "P1 远程·兜底保存");
     await host.getByRole("button", { name: "保存为子方案" }).click();
-    await host.locator("#status").filter({ hasText: "已有同名子方案" }).waitFor();
+    await host.getByRole("button", { name: "再次点击覆盖", exact: true }).waitFor();
     await host.locator('form[aria-label="导入配装为子方案"]').getByRole("button", { name: "取消", exact: true }).click();
 
     // Switching to native list restores drag-sortable rows cleanly.

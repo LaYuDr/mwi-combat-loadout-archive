@@ -127,19 +127,23 @@ async function main() {
       picker('food', 1, [{ itemHrid: '/items/yogurt' }]);
       window.closeFixturePickers = () => { for (const node of fixturePickers) node.remove(); panelFiber.child = previous; };
     });
-    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-target]').length === 4);
-    assert.deepEqual(await page.locator('[data-mwi-scene-target]').allTextContents(), ['ability1', 'equipment1', 'food1', 'drink1']);
-    assert.equal(await page.locator('[data-mwi-scene-target]').evaluateAll(nodes => nodes.every(node => getComputedStyle(node).outlineColor === 'rgb(112, 183, 255)')), true);
+    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-choice]').length === 4);
+    assert.deepEqual(await page.locator('[data-mwi-scene-choice]').allTextContents(), ['ability1', 'equipment1', 'food1', 'drink1']);
+    const visibleChoices = () => page.evaluate(() => fixturePickers.map(list =>
+      [...list.children].filter(node => node.getClientRects().length).map(node => node.textContent)));
+    assert.deepEqual(await visibleChoices(), [['ability1'], ['equipment1'], ['ability0'], ['food1'], ['drink1'], ['food0']]);
+    assert.equal(await page.locator('[data-mwi-scene-choice][data-mwi-scene-target]').count(), 0);
     assert.equal(await page.evaluate(() => MWILoadoutScenes.Adapter.pickerTargets(MWILoadoutScenes.Adapter.current(), [{ kind: 'food', slot: 1, to: null }]).length), 0);
     // The picker stays open while native data catches up: a trigger-only difference
     // must not keep the already-correct food candidate highlighted.
     await page.evaluate(() => { controller.props.characterLoadoutDict[12].foodItemHrids[0] = original.foodItemHrids[0]; });
-    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-target]').length === 3);
-    assert.deepEqual(await page.locator('[data-mwi-scene-target]').allTextContents(), ['ability1', 'equipment1', 'drink1']);
+    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-choice]').length === 3);
+    assert.deepEqual(await page.locator('[data-mwi-scene-choice]').allTextContents(), ['ability1', 'equipment1', 'drink1']);
+    assert.deepEqual((await visibleChoices())[3], ['food0', 'food1']);
     await page.evaluate(() => { controller.props.characterLoadoutDict[12].foodItemHrids[0] = '/items/apple'; });
-    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-target]').length === 4);
+    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-choice]').length === 4);
     await page.evaluate(() => closeFixturePickers());
-    await page.waitForFunction(() => fixturePickers.every(list => !list.querySelector('[data-mwi-scene-target]')));
+    await page.waitForFunction(() => fixturePickers.every(list => !list.querySelector('[data-mwi-scene-choice]')));
     // Large picker (200 items with deep child trees) where target is at index 0
     // and item props sit on a component wrapper ABOVE the choice DOM node.
     await page.evaluate(() => {
@@ -171,10 +175,18 @@ async function main() {
       document.body.append(list);
       window.closeLargePicker = () => { list.remove(); panelFiber.child = previous; };
     });
-    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-target]').length === 1);
-    assert.deepEqual(await page.locator('[data-mwi-scene-target]').allTextContents(), ['top-head']);
+    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-choice]').length === 1);
+    assert.deepEqual(await page.locator('[data-mwi-scene-choice]').allTextContents(), ['top-head']);
+    assert.equal(await page.locator('[data-mwi-scene-filter] > :visible').count(), 1);
+    const largeList = page.locator('[data-mwi-scene-filter]');
+    await largeList.evaluate(list => { window.firstChoice = list.firstChild; firstChoice.remove(); });
+    await page.locator('[data-mwi-scene-filter="empty"]').waitFor();
+    assert.equal(await largeList.locator(':scope > :visible').count(), 0);
+    await largeList.evaluate(list => list.prepend(firstChoice));
+    await page.locator('[data-mwi-scene-choice]').waitFor();
+    assert.deepEqual(await largeList.locator(':scope > :visible').allTextContents(), ['top-head']);
     await page.evaluate(() => closeLargePicker());
-    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-target]').length === 0);
+    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-choice]').length === 0);
     // Empty-target remove button highlight + top picker guide bar (including missing/blocked target warning).
     await page.evaluate(() => {
       const ctx = MWILoadoutScenes.Adapter.current(), root = document.getElementById('root')._reactRootContainer.current;
@@ -205,8 +217,8 @@ async function main() {
         paint();
       };
     });
-    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-target]').length === 1);
-    assert.deepEqual(await page.locator('[data-mwi-scene-target]').allTextContents(), ['移除']);
+    await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-choice]').length === 1);
+    assert.deepEqual(await page.locator('[data-mwi-scene-choice]').allTextContents(), ['移除']);
     assert.match(await page.locator('[data-mwi-picker-guide]').textContent(), /清空槽位/);
     await page.evaluate(() => closeEmptyTargetPicker());
     await page.waitForFunction(() => document.querySelectorAll('[data-mwi-picker-guide]').length === 0);
@@ -369,17 +381,23 @@ async function main() {
     // Step 2: Row added -> highlights Dependency dropdown; opening listbox highlights 自身.
     await page.waitForFunction(() => document.querySelector('[data-field="dependencyHrid"][data-mwi-scene-target]'));
     await page.locator('[data-field="dependencyHrid"] [role="combobox"]').click();
-    await page.waitForFunction(() => document.querySelector('li[data-value="/combat_trigger_dependencies/self"][data-mwi-scene-target]'));
+    await page.locator('li[data-value="/combat_trigger_dependencies/self"][data-mwi-scene-choice]').waitFor();
+    assert.deepEqual(await page.getByRole('option').allTextContents(), ['自身']);
+    assert.equal(await page.locator('li[data-mwi-scene-target]').count(), 0);
     await page.locator('li[data-value="/combat_trigger_dependencies/self"]').click();
     // Step 3: Condition dropdown highlighted -> pick 当前生命值.
     await page.waitForFunction(() => document.querySelector('[data-field="conditionHrid"][data-mwi-scene-target]'));
     await page.locator('[data-field="conditionHrid"] [role="combobox"]').click();
-    await page.waitForFunction(() => document.querySelector('li[data-value="/combat_trigger_conditions/current_hp"][data-mwi-scene-target]'));
+    await page.locator('li[data-value="/combat_trigger_conditions/current_hp"][data-mwi-scene-choice]').waitFor();
+    assert.deepEqual(await page.getByRole('option').allTextContents(), ['当前生命值']);
+    assert.equal(await page.locator('li[data-mwi-scene-target]').count(), 0);
     await page.locator('li[data-value="/combat_trigger_conditions/current_hp"]').click();
     // Step 4: Comparator dropdown highlighted -> pick 小于或等于 -> auto-prefills 50 & highlights 保存!
     await page.waitForFunction(() => document.querySelector('[data-field="comparatorHrid"][data-mwi-scene-target]'));
     await page.locator('[data-field="comparatorHrid"] [role="combobox"]').click();
-    await page.waitForFunction(() => document.querySelector('li[data-value="/combat_trigger_comparators/less_than_equal"][data-mwi-scene-target]'));
+    await page.locator('li[data-value="/combat_trigger_comparators/less_than_equal"][data-mwi-scene-choice]').waitFor();
+    assert.deepEqual(await page.getByRole('option').allTextContents(), ['小于或等于']);
+    assert.equal(await page.locator('li[data-mwi-scene-target]').count(), 0);
     await page.locator('li[data-value="/combat_trigger_comparators/less_than_equal"]').click();
     await page.waitForFunction(() => document.querySelector('[class*="CombatTriggersSetting_valueInputContainer__"] input')?.value === '50');
     assert.equal(await page.evaluate(() => window.triggerSaveCalls), 0, 'prefill must never auto-save triggers');
@@ -397,7 +415,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('[class*="CombatTriggersSetting_removeButtonContainer__"] button[data-mwi-scene-target]'));
     await page.evaluate(() => closeTriggerMenu());
     await page.waitForFunction(() => document.querySelectorAll('[data-mwi-trigger-guide], [data-mwi-scene-prefilled]').length === 0);
-    pass('portal pickers highlight target skills, exact equipment, food, drinks, empty-slot remove and combat trigger dropdowns/options with safe numeric pre-fill');
+    pass('portal pickers show only the target skill, exact equipment, food, drink, removal or trigger option; changed trigger fields remain highlighted');
     const changes = await host.locator("li").count(); assert.ok(changes >= 6);
     assert.ok(await page.locator("[data-mwi-scene-change]").count() >= 5);
     assert.equal(await page.locator("[data-mwi-scene-comparing]").count(), 1);
@@ -407,12 +425,13 @@ async function main() {
     assert.equal(await page.locator("button [data-mwi-scene-marker]").count(), 0);
     assert.match(await page.locator("[data-mwi-scene-marker] .target-value").allTextContents().then(texts => texts.join("")), /远程兜帽/);
     await page.evaluate(() => { window.markerNativeClicks = 0; document.querySelector('[class*=LoadoutsPanel_setup]').addEventListener('click', () => markerNativeClicks++); });
-    const triggerMarker = page.locator("[data-mwi-scene-marker]").getByRole("button", { name: /^技能 1 · 触发条件/ });
+    const triggerMarker = page.locator("[data-mwi-scene-marker] .target-condition").first();
+    assert.equal(await triggerMarker.evaluate(node => node.tagName === "SPAN" && node.tabIndex < 0), true);
     await triggerMarker.click();
     assert.equal(await page.evaluate(() => markerNativeClicks), 0);
-    assert.equal(await host.locator("#scene-differences").isVisible(), true);
-    assert.match(await host.locator("details[open] pre").first().textContent(), /"value": 0/);
-    assert.match(await host.locator("li:focus").textContent(), /技能 1 · 触发条件/);
+    assert.equal(await host.locator("#scene-differences").isVisible(), false);
+    assert.equal(await page.locator('.target-ability').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(255, 208, 106)');
+    assert.equal(await page.locator('[data-mwi-scene-change="ability_trigger"]').first().evaluate(node => getComputedStyle(node).outlineColor), 'rgb(148, 212, 255)');
     // Replacing native nodes with identical data must restore markers, without duplicates.
     await page.evaluate(() => paint());
     await page.waitForFunction(() => document.querySelectorAll('[data-mwi-scene-marker]').length === 5);

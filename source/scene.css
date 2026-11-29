@@ -715,19 +715,15 @@ pre {
   color: #ffe3a8;
   font-weight: 600;
 }
+.target-ability {
+  background: #ffd06a;
+  color: #221a0a;
+  font-weight: 700;
+}
 .target-condition {
-  color: #ffe09c;
-  border: 0;
-  border-radius: 3px;
-  padding: 2px 3px;
-  min-height: 24px;
-  width: 100%;
-  font: inherit;
-  font-weight: 500;
-  text-align: start;
-  background: rgba(255, 190, 79, 0.12);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  padding: 1px 3px;
+  color: #c5e6ff;
+  cursor: default;
 }
 
 [hidden] { display: none !important; }

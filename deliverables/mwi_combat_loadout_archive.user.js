@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.17
+// @version      0.2.18
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -509,7 +509,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.17","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.18","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -1162,7 +1162,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
     return parts.join(" · ");
   }
   function findOptionByValue(listbox, targetValue) {
-    const options = [...listbox.querySelectorAll('[role="option"], li')].filter(visible);
+    const options = [...listbox.children].filter(node => node.matches('[role="option"], li'));
     for (const option of options) {
       if (option.dataset?.value === targetValue || option.getAttribute("data-value") === targetValue) return option;
       const fiber = hostFiber(option);
@@ -1174,7 +1174,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
     }
     return null;
   }
-  function inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, scrollTargets, guides) {
+  function inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, filters, guides) {
     const menus = [...document.querySelectorAll('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]')].filter(visible);
     if (!menus.length) return;
     const listboxes = [...document.querySelectorAll('ul[role="listbox"]')].filter(visible);
@@ -1305,8 +1305,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
       for (const listbox of listboxes) {
         let rowIdx = -1, field = null;
         if (openSelectTarget.row >= 0 && openSelectTarget.field &&
-            (!openSelectTarget.controls || listbox.id === openSelectTarget.controls ||
-              listbox.closest(`[id="${openSelectTarget.controls.replace(/"/g, '\\"')}"]`) || listboxes.length === 1)) {
+            openSelectTarget.controls?.split(/\s+/).some(id => id && (listbox.id === id || document.getElementById(id)?.contains(listbox)))) {
           rowIdx = openSelectTarget.row;
           field = openSelectTarget.field;
         } else {
@@ -1326,13 +1325,11 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
             }
           }
         }
-        if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field]) {
+        if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field] &&
+            effectiveTriggers[rowIdx]?.[field] !== targetTriggers[rowIdx][field]) {
           const tgtVal = targetTriggers[rowIdx][field];
           const option = findOptionByValue(listbox, tgtVal);
-          if (option) {
-            targets.push(option);
-            scrollTargets.push({ container: listbox, node: option, key: `opt:${rowIdx}:${field}:${tgtVal}` });
-          }
+          filters.set(listbox, option ? [option] : []);
         }
       }
       guides.push({
@@ -1347,20 +1344,20 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
     }
   }
   function pickerGuidance(ctx, changes) {
-    const targets = [], prefilled = [], scrollTargets = [], guides = [], matches = [];
+    const targets = [], prefilled = [], filters = new Map(), guides = [], matches = [];
     const desired = changes.filter(change => ["equipment", "ability", "food", "drink"].includes(change.kind));
     const lists = [...document.querySelectorAll('[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"]')].filter(visible);
     const hasTriggerMenus = Boolean(document.querySelector('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]'));
     if ((!desired.length || !lists.length) && !hasTriggerMenus) {
       lastPickerMatches = [];
-      return { targets, prefilled, scrollTargets, guides };
+      return { targets, prefilled, filters, guides };
     }
     // Host expandos may retain an alternate from before a popup opened or its
     // filter changed. Traverse only the committed tree of this card's setup.
     const resolved = resolveScope(ctx);
     if (!resolved) {
       lastPickerMatches = [];
-      return { targets, prefilled, scrollTargets, guides };
+      return { targets, prefilled, filters, guides };
     }
     const { scope, scopeFiber } = resolved;
     const changeKeys = new Set(desired.map(change => app.Core.stable(change)));
@@ -1375,7 +1372,9 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
           if (prior.list === list && prior.scope === ctx.scope && prior.setup === scope && visible(scope) &&
               changeKeys.has(prior.changeKey) && prior.node.parentElement === list && visible(prior.node) &&
               prior.node.className === prior.className && prior.node.innerHTML === prior.html) {
-            targets.push(prior.node); matches.push(prior);
+            if (!filters.has(list)) filters.set(list, []);
+            filters.get(list).push(prior.node);
+            matches.push(prior);
           }
         }
         continue;
@@ -1401,14 +1400,13 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
       if (matching.length !== 1) continue;
       const change = matching[0];
       const changeKey = app.Core.stable(change);
+      const choices = [];
       let matchedAny = false, blockedMatch = false;
       if (change.to === null) {
         for (const choice of list.children) {
-          if (!visible(choice)) continue;
           if (/removeButton/.test(choice.className)) {
             matchedAny = true;
-            targets.push(choice);
-            scrollTargets.push({ container: list, node: choice, key: changeKey });
+            choices.push(choice);
             matches.push({ node: choice, list, scope: ctx.scope, setup: scope,
               changeKey, className: choice.className, html: choice.innerHTML });
           }
@@ -1438,7 +1436,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
         }
         const multi = list.children.length > 1;
         for (const choice of list.children) {
-          if (!visible(choice)) continue;
           const disabledChoice = /insufficient|requirementsNotMet/.test(choice.className);
           const entry = hosts.get(choice);
           let match = false;
@@ -1462,15 +1459,15 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
             }
           }
           if (match) {
+            choices.push(choice);
             if (disabledChoice) { blockedMatch = true; continue; }
             matchedAny = true;
-            targets.push(choice);
-            scrollTargets.push({ container: list, node: choice, key: changeKey });
             matches.push({ node: choice, list, scope: ctx.scope, setup: scope,
               changeKey, className: choice.className, html: choice.innerHTML });
           }
         }
       }
+      filters.set(list, choices);
       const menuHost = list.closest('[class*="ItemSelector_menu__"], [class*="AbilitySlot_abilitySelector__"]');
       if (menuHost) {
         const goalLabel = change.to === null ? "清空槽位（点「移除」）" : describe(ctx, change, change.to);
@@ -1486,11 +1483,12 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
       }
     }
     lastPickerMatches = matches;
-    if (hasTriggerMenus) inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, scrollTargets, guides);
-    return { targets, prefilled, scrollTargets, guides };
+    if (hasTriggerMenus) inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, filters, guides);
+    return { targets, prefilled, filters, guides };
   }
   function pickerTargets(ctx, changes) {
-    return pickerGuidance(ctx, changes).targets;
+    const { targets, filters } = pickerGuidance(ctx, changes);
+    return targets.concat(...filters.values());
   }
   function actionContexts() {
     const contexts = [];
@@ -5225,10 +5223,11 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
   if (app.started) return;
   app.started = true;
   const { Core, Adapter, Store } = app;
-  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\n.sr-only {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  margin: -1px;\n  overflow: hidden;\n  clip: rect(0, 0, 0, 0);\n  white-space: nowrap;\n  border: 0;\n}\n\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Minimal Underline Tabs Header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n.tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n}\n.tab {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  min-height: 30px;\n  padding: 4px 10px 6px;\n  margin-bottom: -1px;\n  border: 0;\n  border-bottom: 2px solid transparent;\n  border-radius: 4px 4px 0 0;\n  background: transparent;\n  color: var(--scene-muted);\n  font-weight: 500;\n  white-space: nowrap;\n  transition: color .14s ease, border-color .14s var(--scene-ease), background-color .14s ease;\n}\n.tab:hover { color: #eef0f8; background: rgba(255, 255, 255, 0.04); border-bottom-color: transparent; }\n.tab[aria-selected=\"true\"] {\n  color: #ffffff;\n  background: transparent;\n  border-bottom-color: #7d95f5;\n}\n.tab.has-warning { color: var(--scene-warn); }\n.tab-dot, .cloud-dot, .active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n.tab-dot[data-state=\"warn\"], .cloud-dot[data-state=\"warn\"] { background: var(--scene-warn); }\n.tab-dot[data-state=\"busy\"], .cloud-dot[data-state=\"busy\"] { background: #70b7ff; }\n.cloud-dot[data-state=\"ok\"] { background: var(--scene-ok); }\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice,\n.cloud-feedback {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error,\n.cloud-feedback.is-error { color: var(--scene-warn); }\n\n/* Cloud Sync Pane */\n.cloud-panel { display: grid; gap: 7px; }\n.cloud-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.cloud-status {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-weight: 500;\n  min-width: 0;\n}\n.cloud-status.cloud-warning, .cloud-note, .cloud-compare-title { color: var(--scene-warn); }\n.cloud-note { font-size: 0.9em; }\n.cloud-feedback { color: var(--scene-ok); }\n.cloud-actions { display: flex; flex-wrap: wrap; gap: 4px; }\n.cloud-stats {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 10px;\n  padding: 4px 0;\n  font-size: 0.86em;\n  color: var(--scene-muted);\n}\n.cloud-stat-time {\n  margin-inline-start: auto;\n  color: var(--scene-faint);\n  font-variant-numeric: tabular-nums;\n}\n.cloud-compare {\n  display: grid;\n  gap: 6px;\n  padding: 8px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n}\n.cloud-compare-alert { border-inline-start: 2px solid var(--scene-warn); }\n.cloud-compare > summary { font-weight: 500; color: var(--scene-warn); padding: 0; }\n.cloud-facts {\n  display: grid;\n  grid-template-columns: max-content minmax(0, 1fr);\n  gap: 4px 10px;\n  margin: 0;\n  font-size: 0.88em;\n}\n.cloud-facts dt { color: var(--scene-faint); }\n.cloud-facts dd { margin: 0; }\n.cloud-diff { list-style: none; margin: 4px 0 0; padding: 0; font-size: 0.9em; }\n.cloud-diff li { padding: 5px 0; }\n.cloud-diff li div { color: var(--scene-muted); }\n.cloud-confirm {\n  display: grid;\n  gap: 6px;\n  border-inline-start: 2px solid var(--scene-warn);\n  padding-inline-start: 8px;\n  font-size: 0.9em;\n}\n.cloud-tech { border-top: 1px solid var(--scene-line-soft); padding-top: 6px; }\n.cloud-tech-body { display: grid; gap: 3px; font-size: 0.86em; }\n.cloud-link-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; }\n.cloud-panel a { color: #9ecfff; overflow-wrap: anywhere; text-decoration: none; }\n.cloud-panel a:hover { text-decoration: underline; }\n.cloud-privacy { color: var(--scene-faint); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-condition {\n  color: #ffe09c;\n  border: 0;\n  border-radius: 3px;\n  padding: 2px 3px;\n  min-height: 24px;\n  width: 100%;\n  font: inherit;\n  font-weight: 500;\n  text-align: start;\n  background: rgba(255, 190, 79, 0.12);\n  text-decoration: underline;\n  text-underline-offset: 2px;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .tab, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
+  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\n.sr-only {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  margin: -1px;\n  overflow: hidden;\n  clip: rect(0, 0, 0, 0);\n  white-space: nowrap;\n  border: 0;\n}\n\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Minimal Underline Tabs Header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n.tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n}\n.tab {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  min-height: 30px;\n  padding: 4px 10px 6px;\n  margin-bottom: -1px;\n  border: 0;\n  border-bottom: 2px solid transparent;\n  border-radius: 4px 4px 0 0;\n  background: transparent;\n  color: var(--scene-muted);\n  font-weight: 500;\n  white-space: nowrap;\n  transition: color .14s ease, border-color .14s var(--scene-ease), background-color .14s ease;\n}\n.tab:hover { color: #eef0f8; background: rgba(255, 255, 255, 0.04); border-bottom-color: transparent; }\n.tab[aria-selected=\"true\"] {\n  color: #ffffff;\n  background: transparent;\n  border-bottom-color: #7d95f5;\n}\n.tab.has-warning { color: var(--scene-warn); }\n.tab-dot, .cloud-dot, .active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n.tab-dot[data-state=\"warn\"], .cloud-dot[data-state=\"warn\"] { background: var(--scene-warn); }\n.tab-dot[data-state=\"busy\"], .cloud-dot[data-state=\"busy\"] { background: #70b7ff; }\n.cloud-dot[data-state=\"ok\"] { background: var(--scene-ok); }\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice,\n.cloud-feedback {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error,\n.cloud-feedback.is-error { color: var(--scene-warn); }\n\n/* Cloud Sync Pane */\n.cloud-panel { display: grid; gap: 7px; }\n.cloud-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.cloud-status {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-weight: 500;\n  min-width: 0;\n}\n.cloud-status.cloud-warning, .cloud-note, .cloud-compare-title { color: var(--scene-warn); }\n.cloud-note { font-size: 0.9em; }\n.cloud-feedback { color: var(--scene-ok); }\n.cloud-actions { display: flex; flex-wrap: wrap; gap: 4px; }\n.cloud-stats {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 10px;\n  padding: 4px 0;\n  font-size: 0.86em;\n  color: var(--scene-muted);\n}\n.cloud-stat-time {\n  margin-inline-start: auto;\n  color: var(--scene-faint);\n  font-variant-numeric: tabular-nums;\n}\n.cloud-compare {\n  display: grid;\n  gap: 6px;\n  padding: 8px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n}\n.cloud-compare-alert { border-inline-start: 2px solid var(--scene-warn); }\n.cloud-compare > summary { font-weight: 500; color: var(--scene-warn); padding: 0; }\n.cloud-facts {\n  display: grid;\n  grid-template-columns: max-content minmax(0, 1fr);\n  gap: 4px 10px;\n  margin: 0;\n  font-size: 0.88em;\n}\n.cloud-facts dt { color: var(--scene-faint); }\n.cloud-facts dd { margin: 0; }\n.cloud-diff { list-style: none; margin: 4px 0 0; padding: 0; font-size: 0.9em; }\n.cloud-diff li { padding: 5px 0; }\n.cloud-diff li div { color: var(--scene-muted); }\n.cloud-confirm {\n  display: grid;\n  gap: 6px;\n  border-inline-start: 2px solid var(--scene-warn);\n  padding-inline-start: 8px;\n  font-size: 0.9em;\n}\n.cloud-tech { border-top: 1px solid var(--scene-line-soft); padding-top: 6px; }\n.cloud-tech-body { display: grid; gap: 3px; font-size: 0.86em; }\n.cloud-link-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; }\n.cloud-panel a { color: #9ecfff; overflow-wrap: anywhere; text-decoration: none; }\n.cloud-panel a:hover { text-decoration: underline; }\n.cloud-privacy { color: var(--scene-faint); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .tab, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
   let mounted = null, context = null, rows = [], selectedId = null, busy = false, undo = null, confirmation = null;
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
-  const markers = new Map(), pickerGuides = new Map(), scrolledPickers = new WeakMap();
+  const markers = new Map(), pickerGuides = new Map();
+  let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], activeTab = "scenes", diffOpen = false;
   let cachedDiffKey = "", cachedDiff = null, pickerFrame = 0;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
@@ -5289,6 +5288,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
     comparingSetup?.removeAttribute("data-mwi-scene-comparing");
     comparingSetup = null;
     unresolved = [];
+    syncChoiceFilters(new Map());
     for (const node of pickerHighlights) node.removeAttribute("data-mwi-scene-target");
     pickerHighlights = [];
     for (const node of prefilledHighlights) node.removeAttribute("data-mwi-scene-prefilled");
@@ -5555,18 +5555,30 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
     }
     return box;
   }
+  function syncChoiceFilters(next) {
+    for (const [list, choices] of filteredLists) {
+      if (!next.has(list)) list.removeAttribute("data-mwi-scene-filter");
+      for (const choice of choices) {
+        if (!next.get(list)?.includes(choice)) choice.removeAttribute("data-mwi-scene-choice");
+      }
+    }
+    for (const [list, choices] of next) {
+      for (const choice of choices) choice.setAttribute("data-mwi-scene-choice", "");
+      list.setAttribute("data-mwi-scene-filter", choices.length ? "matched" : "empty");
+    }
+    filteredLists = next;
+  }
+
   function syncPicker() {
-    let next = [], nextPrefilled = [], scrollTargets = [], guides = [];
+    let next = [], nextPrefilled = [], filters = new Map(), guides = [];
     const row = selected();
-    const hasOpen = pickerHighlights.length || prefilledHighlights.length || pickerGuides.size || document.querySelector(pickerSelector);
+    const hasOpen = filteredLists.size || pickerHighlights.length || prefilledHighlights.length || pickerGuides.size || document.querySelector(pickerSelector);
     if (mounted && context && row && !failure && hasOpen) {
       try {
-        const result = Adapter.pickerGuidance
-          ? Adapter.pickerGuidance(context, currentDiff(context, row))
-          : { targets: Adapter.pickerTargets(context, currentDiff(context, row)), prefilled: [], scrollTargets: [], guides: [] };
+        const result = Adapter.pickerGuidance(context, currentDiff(context, row));
         next = result.targets || [];
         nextPrefilled = result.prefilled || [];
-        scrollTargets = result.scrollTargets || [];
+        filters = result.filters;
         guides = result.guides || [];
       } catch (_) { /* Unknown picker: retain the slot guide. */ }
     }
@@ -5592,17 +5604,11 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
       else guide.host.prepend(node);
       pickerGuides.set(guide.host, { node, key: guide.key });
     }
-    for (const item of scrollTargets) {
-      if (!item?.container || !item.node || !item.node.isConnected) continue;
-      if (scrolledPickers.get(item.container) === item.key) continue;
-      scrolledPickers.set(item.container, item.key);
-      try { item.node.scrollIntoView({ block: "nearest", inline: "nearest" }); }
-      catch (_) { /* Ignore non-scrollable containers. */ }
-    }
+    syncChoiceFilters(filters);
   }
   function schedulePickerSync() {
     if (pickerFrame || !mounted || !context || !selected() || failure) return;
-    if (!pickerHighlights.length && !prefilledHighlights.length && !pickerGuides.size && !document.querySelector(pickerSelector)) return;
+    if (!filteredLists.size && !pickerHighlights.length && !prefilledHighlights.length && !pickerGuides.size && !document.querySelector(pickerSelector)) return;
     pickerFrame = requestAnimationFrame(() => {
       pickerFrame = 0;
       syncPicker();
@@ -6315,24 +6321,24 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
   function syncTargets(changes) {
     const targets = new Set(), slotTargets = new Set(), groups = new Map();
     unresolved = [];
-    for (const [index, change] of changes.entries()) {
+    for (const change of changes) {
       const destination = Adapter.target(context, change);
       if (!destination) { unresolved.push(change); continue; }
       targets.add(destination);
+      destination.setAttribute("data-mwi-scene-change", change.kind);
       let slot = Adapter.target(context, { ...change, kind: change.kind.replace(/_trigger$/, "") });
       if (change.kind === "setting") slot = slot?.closest('[class*="LoadoutsPanel_metadata__"]') || slot;
       if (slot?.matches("label")) slot = slot.parentElement;
       if (!slot) continue;
       if (change.kind !== "setting") slotTargets.add(slot);
       const entries = groups.get(slot) || [];
-      entries.push({ change, index });
+      entries.push(change);
       groups.set(slot, entries);
     }
     for (const old of highlighted) if (!targets.has(old)) {
       old.removeAttribute("data-mwi-scene-change");
       old.removeAttribute("data-mwi-scene-pulse");
     }
-    for (const node of targets) node.setAttribute("data-mwi-scene-change", "");
     highlighted = [...targets];
     for (const old of highlightedSlots) if (!slotTargets.has(old)) old.removeAttribute("data-mwi-scene-slot-change");
     for (const node of slotTargets) node.setAttribute("data-mwi-scene-slot-change", "");
@@ -6344,7 +6350,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
     for (const [slot, marker] of markers) if (!groups.has(slot) || !marker.host.isConnected) { marker.host.remove(); markers.delete(slot); }
     for (const [slot, entries] of groups) {
       let marker = markers.get(slot);
-      const key = Core.stable(entries.map(({ change, index }) => [index, change.label, Adapter.describe(context, change, change.to)]));
+      const key = Core.stable(entries.map(change => [change.label, Adapter.describe(context, change, change.to)]));
       if (!marker) {
         const host = el("span", null, { "data-mwi-scene-marker": "" }), shadow = host.attachShadow({ mode: "open" });
         const content = el("div", null, { class: "target-markers" });
@@ -6357,20 +6363,15 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
       if (marker.key === key) continue;
       marker.key = key;
       marker.content.replaceChildren();
-      for (const { change, index } of entries) {
+      for (const change of entries) {
         const goal = Adapter.describe(context, change, change.to);
         if (change.kind.endsWith("_trigger")) {
-          const node = button(change.to.length ? `条件 ${change.to.length} 项` : "无附加条件", () => {
-            setTab("scenes");
-            setDiffOpen(true);
-            const item = mounted.list.children[index];
-            item?.querySelector("details")?.setAttribute("open", "");
-            item?.focus({ preventScroll: true });
-            item?.scrollIntoView({ block: "center", behavior: "instant" });
-          }, { class: "target-condition", "aria-label": `${change.label}：${goal}` });
+          const node = el("span", change.to.length ? `条件 ${change.to.length} 项` : "无附加条件", {
+            class: "target-condition", title: goal
+          });
           marker.content.append(node);
         } else {
-          marker.content.append(el("span", `→ ${goal}`, { class: "target-value", "aria-label": `${change.label}目标：${goal}` }));
+          marker.content.append(el("span", `→ ${goal}`, { class: change.kind === "ability" ? "target-value target-ability" : "target-value", "aria-label": `${change.label}目标：${goal}` }));
         }
       }
     }
@@ -6630,10 +6631,12 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutClipboardV2 
       '[data-mwi-scene-slot-change]:not([data-mwi-scene-change]) { position: relative; z-index: 1; outline: 1.5px dashed rgba(255, 190, 79, 0.82) !important; outline-offset: 0 !important; border-radius: 6px !important; background: rgba(255, 190, 79, 0.08) !important; }',
       '[data-mwi-scene-change] { position: relative; z-index: 2; outline: 2px solid #ffbe4f !important; outline-offset: 0 !important; border-radius: 6px !important; background: rgba(255, 190, 79, 0.16) !important; box-shadow: 0 0 0 1px rgba(255, 190, 79, 0.48), 0 0 12px rgba(255, 190, 79, 0.36), inset 0 0 10px rgba(255, 190, 79, 0.15) !important; }',
       '[data-mwi-scene-change] [class*="Item_itemContainer__"], [data-mwi-scene-change] [class*="Ability_ability__"] { box-shadow: inset 0 0 0 2px rgba(255, 210, 122, 0.88) !important; }',
+      '[data-mwi-scene-change="ability"] [class*="AbilitySlot_abilityContainer__"] { outline: 3px solid #ffd06a !important; outline-offset: -3px; }',
+      '[data-mwi-scene-change$="_trigger"][class*="CombatTriggersSetting_settingButton__"] { background: #193e63 !important; color: #eff8ff !important; outline: 3px solid #94d4ff !important; box-shadow: none !important; }',
       '[data-mwi-scene-target] { position: relative; z-index: 2; outline: 3px solid #70b7ff !important; outline-offset: -3px !important; border-radius: 6px !important; background: rgba(112, 183, 255, 0.2) !important; box-shadow: inset 0 0 0 5px #171822, 0 0 0 2px rgba(112, 183, 255, 0.6), 0 0 14px rgba(112, 183, 255, 0.6) !important; }',
-      '[class*="CombatTriggersSetting_combatTriggersEditMenu__"] [data-mwi-scene-target] { outline: 2px solid #70b7ff !important; outline-offset: -1px !important; background: rgba(112, 183, 255, 0.22) !important; box-shadow: 0 0 0 1px rgba(112, 183, 255, 0.55), 0 0 10px rgba(112, 183, 255, 0.45) !important; }',
-      'li[data-mwi-scene-target], [role="option"][data-mwi-scene-target] { outline: 2px solid #70b7ff !important; outline-offset: -2px !important; background: #1f4fd6 !important; color: #ffffff !important; font-weight: 600 !important; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24), 0 0 10px rgba(31, 79, 214, 0.45) !important; }',
-      'li[data-mwi-scene-target]:hover, [role="option"][data-mwi-scene-target]:hover { background: #2558e8 !important; color: #ffffff !important; }',
+      '[class*="CombatTriggersSetting_combatTriggersEditMenu__"] [data-mwi-scene-target] { outline: 3px solid #94d4ff !important; outline-offset: 0 !important; background: #183e67 !important; box-shadow: inset 0 0 0 2px #112238 !important; }',
+      '[data-mwi-scene-filter] > :not([data-mwi-scene-choice]) { display: none !important; }',
+      '[data-mwi-scene-filter="empty"]::before { content: "当前列表没有目标选项"; grid-column: 1 / -1; padding: 6px; color: inherit; text-align: center; }',
       '[data-mwi-scene-prefilled] { position: relative; z-index: 2; outline: 2px solid #6ad89a !important; outline-offset: -1px !important; border-radius: 6px !important; background: rgba(106, 216, 154, 0.14) !important; box-shadow: 0 0 10px rgba(106, 216, 154, 0.34) !important; }',
       '[data-mwi-picker-guide], [data-mwi-trigger-guide] { margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; background: #141826; border: 1px solid rgba(112, 183, 255, 0.38); border-left: 3px solid #70b7ff; color: #eef0f8; font: 12px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; text-align: left; }',
       '[data-mwi-picker-guide][data-state="warn"], [data-mwi-trigger-guide][data-state="warn"] { border-color: rgba(242, 196, 109, 0.45); border-left-color: #f2c46d; color: #ffe3a8; }',

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.18] - 2026-11-29
+
+### Changed
+
+- 技能目标使用高对比黄签，待修改的触发条件以亮蓝色标出。槽下条件数量改为纯文本，原生选择列表只显示子方案所需的目标或移除操作。
+
 ## [0.2.17] - 2026-11-28
 
 ### Changed

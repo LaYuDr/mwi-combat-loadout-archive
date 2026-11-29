@@ -53,8 +53,8 @@ module.exports = async function checkSceneTypes(browser, content, fixture, pass)
         }
         document.body.append(list);
       });
-      await page.locator('#tool-picker [data-mwi-scene-target]').waitFor();
-      assert.deepEqual(await page.locator('#tool-picker [data-mwi-scene-target]').allTextContents(), ["target tool"]);
+      await page.locator('#tool-picker [data-mwi-scene-choice]').waitFor();
+      assert.deepEqual(await page.locator('#tool-picker > :visible').allTextContents(), ["target tool"]);
       await page.evaluate(() => closeToolPicker());
       // Updating retains the parent type and all raw fields, then survives a page reload.
       await host.locator(".active-actions").getByRole("button", { name: "更新", exact: true }).click();
