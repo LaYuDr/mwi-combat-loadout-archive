@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.21] - 2026-11-30
+
+### Changed
+
+- 移除配装总览右上角的「虚拟配装」跳转按钮。
+
 ## [0.2.20] - 2026-11-30
 
 ### Changed

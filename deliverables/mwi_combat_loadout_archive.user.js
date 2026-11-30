@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.20
+// @version      0.2.21
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -509,7 +509,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.20","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.21","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -3658,7 +3658,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       reload = async () => {
         const entries = await app.Virtual.list(this.props.owner);
         if (this.alive) {
-          this.props.onCountChange?.(entries.length);
           const signature = JSON.stringify(entries);
           if (signature !== this.signature) {
             this.signature = signature;
@@ -4292,17 +4291,8 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     const Card = makeCard(React, controller.constructor, SceneCount);
     const mounted = { panel, requirements: readRequirements(codec) };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
-    let virtualCountNode = null, virtualCount = 0;
     let filterQuery = "", filterType = "all";
     const h = React.createElement;
-
-    function updateVirtualCount(count) {
-      virtualCount = count || 0;
-      if (!virtualCountNode) return;
-      const text = virtualCount > 0 ? String(virtualCount) : "";
-      if (virtualCountNode.textContent !== text) virtualCountNode.textContent = text;
-      virtualCountNode.hidden = !text;
-    }
 
     function changeCollapsed(owner, change) {
       const { characterInfo, characterLoadoutDict } = controller.props;
@@ -4470,20 +4460,10 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
         })
       }, allCollapsed ? "全部展开" : "全部收起");
 
-      const jumpVirtual = showGrid && VirtualPanel && h("button", {
-        key: "mwi-overview-jump-virtual", type: "button", className: "mwi-overview-button mwi-overview-ghost-btn",
-        onClick: () => mounted.panel?.querySelector?.("#mwi-virtual-section")?.scrollIntoView?.({ block: "start", behavior: "smooth" })
-      }, "虚拟配装", h("span", {
-        className: "mwi-overview-scene-count",
-        hidden: !virtualCount,
-        ref: node => { virtualCountNode = node; }
-      }, virtualCount > 0 ? String(virtualCount) : ""));
-
       const toolbar = h("div", { key: "mwi-overview-toolbar", className: "mwi-overview-toolbar" },
         segmented,
         filterControls,
         h("div", { className: "mwi-overview-toolbar-right" },
-          jumpVirtual,
           toggleAll),
         showGrid && collapseSaveFailed && h("span", { className: "mwi-overview-toolbar-note", role: "status" }, "折叠状态未能保存，刷新后可能恢复之前的状态。"));
 
@@ -4504,7 +4484,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
           owner,
           nativeProps: props,
           getCatalog: () => app.VirtualDraft.catalog(codec, sprites),
-          onCountChange: updateVirtualCount,
           nativeIcons: Object.fromEntries(rows.map(row => [props.characterLoadoutDict[row.props["data-loadout-id"]].actionTypeHrid || "", children(React, row)[1]]))
         }));
       }

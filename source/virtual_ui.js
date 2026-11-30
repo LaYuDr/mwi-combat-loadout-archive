@@ -305,7 +305,6 @@
       reload = async () => {
         const entries = await app.Virtual.list(this.props.owner);
         if (this.alive) {
-          this.props.onCountChange?.(entries.length);
           const signature = JSON.stringify(entries);
           if (signature !== this.signature) {
             this.signature = signature;

@@ -3105,7 +3105,6 @@
       reload = async () => {
         const entries = await app.Virtual.list(this.props.owner);
         if (this.alive) {
-          this.props.onCountChange?.(entries.length);
           const signature = JSON.stringify(entries);
           if (signature !== this.signature) {
             this.signature = signature;
@@ -3739,17 +3738,8 @@
     const Card = makeCard(React, controller.constructor, SceneCount);
     const mounted = { panel, requirements: readRequirements(codec) };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
-    let virtualCountNode = null, virtualCount = 0;
     let filterQuery = "", filterType = "all";
     const h = React.createElement;
-
-    function updateVirtualCount(count) {
-      virtualCount = count || 0;
-      if (!virtualCountNode) return;
-      const text = virtualCount > 0 ? String(virtualCount) : "";
-      if (virtualCountNode.textContent !== text) virtualCountNode.textContent = text;
-      virtualCountNode.hidden = !text;
-    }
 
     function changeCollapsed(owner, change) {
       const { characterInfo, characterLoadoutDict } = controller.props;
@@ -3917,20 +3907,10 @@
         })
       }, allCollapsed ? "全部展开" : "全部收起");
 
-      const jumpVirtual = showGrid && VirtualPanel && h("button", {
-        key: "mwi-overview-jump-virtual", type: "button", className: "mwi-overview-button mwi-overview-ghost-btn",
-        onClick: () => mounted.panel?.querySelector?.("#mwi-virtual-section")?.scrollIntoView?.({ block: "start", behavior: "smooth" })
-      }, "虚拟配装", h("span", {
-        className: "mwi-overview-scene-count",
-        hidden: !virtualCount,
-        ref: node => { virtualCountNode = node; }
-      }, virtualCount > 0 ? String(virtualCount) : ""));
-
       const toolbar = h("div", { key: "mwi-overview-toolbar", className: "mwi-overview-toolbar" },
         segmented,
         filterControls,
         h("div", { className: "mwi-overview-toolbar-right" },
-          jumpVirtual,
           toggleAll),
         showGrid && collapseSaveFailed && h("span", { className: "mwi-overview-toolbar-note", role: "status" }, "折叠状态未能保存，刷新后可能恢复之前的状态。"));
 
@@ -3951,7 +3931,6 @@
           owner,
           nativeProps: props,
           getCatalog: () => app.VirtualDraft.catalog(codec, sprites),
-          onCountChange: updateVirtualCount,
           nativeIcons: Object.fromEntries(rows.map(row => [props.characterLoadoutDict[row.props["data-loadout-id"]].actionTypeHrid || "", children(React, row)[1]]))
         }));
       }
