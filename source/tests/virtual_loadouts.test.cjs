@@ -26,11 +26,11 @@ function harness() {
     } } };
     queueMicrotask(() => req.onsuccess()); return req;
   } };
-  const app = { Core, Adapter: { cloudContext: () => ({ character: current }) },
+  const app = { Core, Adapter: { characterContext: () => ({ character: current }) },
     Store: { create: async (ctx, title) => { adopted.push({ ctx, title }); return {}; } } };
   const ctx = { MWILoadoutScenes: app, indexedDB, location: { origin: "https://milkywayidle.com" },
-    crypto: { randomUUID }, URL, __mwiLoadoutClipboardV2: async (...args) => { calls.push(args); return typeof text === "function" ? text() : text; } };
-  for (const file of ["cloud_sync.js", "virtual_loadouts.js"])
+    crypto: { randomUUID }, URL, __mwiLoadoutReadShare: async (...args) => { calls.push(args); return typeof text === "function" ? text() : text; } };
+  for (const file of ["share_format.js", "virtual_loadouts.js"])
     vm.runInNewContext(fs.readFileSync(require.resolve("../" + file), "utf8"), ctx);
   return { app, calls, adopted, set: value => { text = value; }, switch: value => { current = value; } };
 }
@@ -56,7 +56,7 @@ test("subscriptions validate sources, cache offline, follow removals, isolate ch
   const h = harness(), V = h.app.Virtual;
   for (const invalid of ["https://evil.test/72loadout12", "https://clipboard.im/s/abc", "72loadout0"])
     assert.throws(() => V.source(invalid));
-  await assert.rejects(V.subscribe(71,"72loadout12"),/尚无/);
+  await assert.rejects(V.subscribe(71,"72loadout12"),/暂无/);
   h.set(doc([scene]));
   const entry = await V.subscribe(71,"https://clipboard.im/72loadout12");
   await V.subscribe(71,"72loadout12");
@@ -84,7 +84,6 @@ test("local virtual copies retain data and adoption rebinds parent ID without al
   const h = harness(), V = h.app.Virtual;
   const row = await V.save(71,"本地方案",snapshot);
   assert.equal(row.board,null); assert.equal((await V.list(71)).length,1);
-  h.app.Cloud = {changed() {}};
   await V.adopt(71,scene,{...snapshot.raw,id:55},"我的方案");
   assert.equal(h.adopted[0].ctx.raw.id,55); assert.equal(scene.snapshot.raw.id,12);
   assert.equal(h.adopted[0].ctx.scope,"https://milkywayidle.com|71|55");

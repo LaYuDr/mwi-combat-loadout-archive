@@ -13,22 +13,12 @@
   ];
   let runtime, showGrid = true, activeScene = null;
 
-  function shortCloudWarning(info) {
-    if (info.nativeMismatch) return "云端不同";
-    if (info.conflicts) return "版本冲突";
-    if (info.kind === "setup") return "需更新";
-    if (info.kind === "blocked") return "同步暂停";
-    if (info.kind === "error") return "同步重试";
-    if (info.offline && info.warning) return "待联网";
-    return info.label;
-  }
-
   // One scene workspace at a time, scoped to the card rather than the game's
   // selected loadout. Read fresh props on every operation and never select a
   // native detail page just to access saved scenes.
   function currentScene() {
     if (!activeScene) return null;
-    const { controller, owner: characterId, id, element, tab } = activeScene;
+    const { controller, owner: characterId, id, element } = activeScene;
     const props = controller.props, panel = app.Adapter.visibleLoadoutPanel();
     if (!showGrid || controller.state.selectedCharacterLoadoutId !== null ||
         props.characterInfo?.characterID !== characterId || !props.characterLoadoutDict?.[id] ||
@@ -45,15 +35,6 @@
     return {
       raw, owner, scope: `${owner}|${id}`, panel, details, setup, props, sceneMount,
       overview: true,
-      overviewTab: tab || "scenes",
-      setOverviewTab: nextTab => {
-        if (!activeScene || activeScene.controller !== controller || activeScene.owner !== characterId || activeScene.id !== id) return;
-        const normalized = nextTab === "cloud" ? "cloud" : "scenes";
-        if (activeScene.tab !== normalized) {
-          activeScene = { ...activeScene, tab: normalized };
-          controller.forceUpdate();
-        }
-      },
       closeOverviewScenes: () => {
         if (!activeScene || activeScene.controller !== controller || activeScene.owner !== characterId || activeScene.id !== id) return;
         activeScene = null;
@@ -178,97 +159,6 @@
     return React.cloneElement(setup, null, sections);
   }
 
-  // Only the small status controls subscribe. An update never rerenders native slots.
-  function makeCloudLabel(React) {
-    const h = React.createElement;
-    return class CloudLabel extends React.Component {
-      componentDidMount() { this.listen(); }
-      componentDidUpdate(prev) {
-        if (prev.owner !== this.props.owner || prev.ids !== this.props.ids) this.listen();
-        else this.repaint();
-      }
-      componentWillUnmount() { this.unsubscribe?.(); }
-      repaint() {
-        if (this.props.tally) this.paintTally(this.warningCount || 0);
-        else if (this.lastInfo) this.paintCard(this.lastInfo);
-      }
-      listen() {
-        this.unsubscribe?.();
-        const { owner, ids } = this.props;
-        const warnings = new Set();
-        const idList = ids ? ids.split(",").filter(Boolean).map(Number) : [];
-        const refresh = id => {
-          const info = app.Cloud.info(owner, id);
-          if (!this.props.tally) {
-            this.lastInfo = info;
-            this.paintCard(info);
-            return;
-          }
-          if (info.warning) warnings.add(id);
-          else warnings.delete(id);
-          this.firstWarning = idList.find(entry => warnings.has(entry)) || null;
-          this.warningCount = warnings.size;
-          this.paintTally(warnings.size);
-        };
-        const stops = idList.map(id => {
-          refresh(id);
-          return app.Cloud.subscribe(owner, id, () => refresh(id));
-        });
-        if (!idList.length && this.props.tally) { this.warningCount = 0; this.paintTally(0); }
-        this.unsubscribe = () => stops.forEach(stop => stop());
-      }
-      paintCard(info) {
-        if (!this.label) return;
-        const state = info.warning ? "warn" :
-          info.kind === "busy" || info.kind === "pending" ? "busy" :
-          info.kind === "ok" && !info.offline ? "ok" : "idle";
-        const fullLabel = "云同步 · " + info.label;
-        if (this.label.dataset) this.label.dataset.state = state;
-        this.label.title = fullLabel;
-        if (typeof this.label.setAttribute === "function") this.label.setAttribute("aria-label", fullLabel);
-        this.label.classList.toggle("mwi-cloud-warning", info.warning);
-        this.label.hidden = !info.warning;
-        if (this.text) {
-          const shortText = info.warning ? shortCloudWarning(info) : "";
-          if (this.text.textContent !== shortText) this.text.textContent = shortText;
-          this.text.hidden = !shortText;
-        }
-      }
-      paintTally(count) {
-        if (!this.label) return;
-        const text = count ? count + " 套配装待处理" : "";
-        if (this.label.textContent !== text) this.label.textContent = text;
-        this.label.hidden = !text;
-        this.label.classList.toggle("mwi-cloud-warning", count > 0);
-      }
-      render() {
-        if (this.props.tally) {
-          return h("button", {
-            type: "button",
-            className: "mwi-overview-cloud mwi-overview-cloud-tally",
-            ref: node => { this.label = node; },
-            onClick: () => { if (this.firstWarning != null) this.props.onJumpWarning?.(this.firstWarning); }
-          });
-        }
-        return h("button", {
-          type: "button",
-          className: "mwi-overview-cloud-btn" + (this.props.active ? " mwi-overview-cloud-active" : ""),
-          "aria-expanded": Boolean(this.props.active),
-          onClick: this.props.onOpenCloud,
-          ref: node => { this.label = node; }
-        },
-          h("svg", {
-            className: "mwi-overview-cloud-icon", width: 15, height: 15, viewBox: "0 0 16 16",
-            fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round",
-            "aria-hidden": true
-          },
-            h("path", { d: "M4.5 12.25h7.25a2.75 2.75 0 0 0 .42-5.47A4 4 0 0 0 4.55 5.6 2.5 2.5 0 0 0 4.5 12.25Z" }),
-            h("circle", { className: "mwi-overview-cloud-pip", cx: "13", cy: "3.5", r: "2.1", stroke: "none" })),
-          h("span", { className: "mwi-overview-cloud-text", ref: node => { this.text = node; } }));
-      }
-    };
-  }
-
   // Lightweight scene count badge: reads once per owner and updates via DOM ref without rerendering native slots.
   function makeSceneCount(React) {
     const h = React.createElement;
@@ -353,7 +243,7 @@
     };
   }
 
-  function makeCard(React, NativePanel, CloudLabel, SceneCount) {
+  function makeCard(React, NativePanel, SceneCount) {
     const h = React.createElement;
     class NativeSlots extends NativePanel {
       constructor(props) {
@@ -394,12 +284,11 @@
       updateOptions = change => this.update(this.props.sendOptions, change);
       render() {
         const { id, name, icon, toggleScenes, toggleCard, nativeProps, overviewCollapsed, countTracker } = this.props;
-        const { overviewContentId, overviewScenesOpen, overviewTab } = nativeProps;
+        const { overviewContentId, overviewScenesOpen } = nativeProps;
         const toggleLabel = overviewCollapsed ? "展开" : "收起";
         const ownerId = nativeProps.characterInfo.characterID;
         const ownerKey = `${root.location?.origin || ""}|${ownerId}`;
-        const scenesOpen = Boolean(overviewScenesOpen && overviewTab !== "cloud");
-        const cloudOpen = Boolean(overviewScenesOpen && overviewTab === "cloud");
+        const scenesOpen = Boolean(overviewScenesOpen);
         const content = overviewCollapsed ? h("div", { id: overviewContentId, hidden: true })
           : this.state.failed ? h("p", { id: overviewContentId, className: "mwi-overview-notice", role: "status" }, "这套配装暂时无法展开，请刷新游戏后重试。")
             : h(NativeSlots, { ...nativeProps, updateLoadoutSlotHandler: this.updateSlot, updateLoadoutHandler: this.updateOptions });
@@ -428,19 +317,13 @@
                 icon,
                 h("span", { className: "mwi-overview-name" }, name))),
             h("div", { className: "mwi-overview-card-actions" },
-              app.Cloud && h(CloudLabel, {
-                owner: ownerId,
-                ids: String(id),
-                active: cloudOpen,
-                onOpenCloud: () => toggleScenes(this.element, "cloud")
-              }),
               h("button", {
                 type: "button",
                 className: "mwi-overview-button mwi-overview-scenes-btn" + (scenesOpen ? " mwi-overview-scenes-active" : ""),
                 "aria-label": `${name}的子方案`,
                 "aria-expanded": scenesOpen,
                 "aria-controls": `${overviewContentId}-scenes`,
-                onClick: () => toggleScenes(this.element, "scenes")
+                onClick: () => toggleScenes(this.element)
               }, "子方案", countTracker && h(SceneCount, { tracker: countTracker, ownerKey, id })))),
           content,
           !overviewCollapsed && this.state.notice && h("p", { className: "mwi-overview-notice", role: "status" }, this.state.notice));
@@ -453,11 +336,10 @@
         typeof controller.renderMainView !== "function" || typeof controller.forceUpdate !== "function")
       throw Error("配装总览暂不兼容当前游戏组件，请更新脚本后刷新游戏。");
     const render = controller.render;
-    const CloudLabel = makeCloudLabel(React);
     const SceneCount = makeSceneCount(React);
     const countTracker = createCountTracker();
     const VirtualPanel = app.makeVirtualPanel?.(React, app.makeVirtualPreview?.(React, controller.constructor));
-    const Card = makeCard(React, controller.constructor, CloudLabel, SceneCount);
+    const Card = makeCard(React, controller.constructor, SceneCount);
     const mounted = { panel, requirements: readRequirements(codec) };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
     let virtualCountNode = null, virtualCount = 0;
@@ -509,27 +391,12 @@
       return true;
     }
 
-    function openCardPanel(owner, id, element, tab = "scenes") {
+    function openCardPanel(owner, id, element) {
       if (!element || !currentCard(owner, id, element, { id })) return;
-      const targetTab = tab === "cloud" ? "cloud" : "scenes";
-      const sameCard = activeScene?.controller === controller && activeScene.owner === owner && activeScene.id === id;
-      const closing = sameCard && activeScene.tab === targetTab;
-      activeScene = closing ? null : { controller, owner, id, element, tab: targetTab };
+      const closing = activeScene?.controller === controller && activeScene.owner === owner && activeScene.id === id;
+      activeScene = closing ? null : { controller, owner, id, element };
       if (closing) controller.forceUpdate();
       else changeCollapsed(owner, ids => ids.delete(id));
-    }
-
-    function jumpToWarning(owner, id) {
-      if (filterQuery || filterType !== "all") {
-        filterQuery = "";
-        filterType = "all";
-        controller.forceUpdate();
-      }
-      const element = mounted.panel?.querySelector?.(`[data-mwi-overview-id="${id}"]`);
-      if (!element) return;
-      activeScene = { controller, owner, id, element, tab: "cloud" };
-      changeCollapsed(owner, ids => ids.delete(id));
-      element.scrollIntoView?.({ block: "center", behavior: "smooth" });
     }
 
     function renderOverview(native) {
@@ -551,14 +418,13 @@
         const id = row.props?.["data-loadout-id"], loadout = props.characterLoadoutDict[id];
         if (!Number.isSafeInteger(id) || loadout?.id !== id || typeof loadout.name !== "string" ||
             typeof row.props.onClick !== "function") throw Error("配装列表结构已变化");
-        app.Cloud?.observeNative?.(owner, id, loadout);
         const overviewCollapsed = collapsed.has(id);
         const isCardActive = activeScene?.controller === controller && activeScene.owner === owner && activeScene.id === id;
         return h(Card, {
           key: `${owner}:${id}`, id, name: loadout.name, actionType: loadout.actionTypeHrid || "", overviewCollapsed,
           icon: children(React, row)[1],
           countTracker,
-          toggleScenes: (element, tab = "scenes") => openCardPanel(owner, id, element, tab),
+          toggleScenes: element => openCardPanel(owner, id, element),
           toggleCard: () => changeCollapsed(owner, ids => {
             if (overviewCollapsed) ids.delete(id);
             else ids.add(id);
@@ -569,7 +435,6 @@
             overviewRequirements: mounted.requirements,
             overviewContentId: `mwi-loadout-content-${owner}-${id}`,
             overviewScenesOpen: isCardActive,
-            overviewTab: isCardActive ? activeScene.tab : "scenes",
             overviewCanUpdateOptions: typeof props.updateLoadoutHandler === "function"
           },
           sendSlot: (element, change) => sendSlot(owner, id, element, change),
@@ -668,10 +533,6 @@
         segmented,
         filterControls,
         h("div", { className: "mwi-overview-toolbar-right" },
-          showGrid && app.Cloud && h(CloudLabel, {
-            key: "sync", owner, ids: cards.map(card => card.props.id).join(","), tally: true,
-            onJumpWarning: id => jumpToWarning(owner, id)
-          }),
           jumpVirtual,
           toggleAll),
         showGrid && collapseSaveFailed && h("span", { className: "mwi-overview-toolbar-note", role: "status" }, "折叠状态未能保存，刷新后可能恢复之前的状态。"));

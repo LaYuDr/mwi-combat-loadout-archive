@@ -60,10 +60,10 @@
   const owner = character => location.origin + "|" + character;
   const list = character => transaction(owner(character), "readonly", rows => rows);
   async function read(board) {
-    const parsed = source(board), io = root.__mwiLoadoutClipboardV2;
+    const parsed = source(board), io = root.__mwiLoadoutReadShare;
     if (typeof io !== "function") throw Error("请更新开发加载器后刷新游戏页面。");
     const text = await io(parsed.board); // Subscriptions always read, never write to the author's board.
-    const doc = app.Cloud.parse(parsed.character, parsed.loadoutId, text);
+    const doc = app.ShareFormat.parse(parsed.character, parsed.loadoutId, text);
     const scenes = doc.scenes.filter(row => row.removedAt == null);
     if (doc.native) scenes.unshift({ id: "native:" + parsed.loadoutId, name: "当前配装 · " + doc.native.snapshot.raw.name,
       snapshot: doc.native.snapshot, updatedAt: doc.native.updatedAt, native: true });
@@ -72,7 +72,7 @@
   async function subscribe(character, input) {
     const { board } = source(input), scope = owner(character);
     const scenes = await read(board);
-    if (!scenes.length) throw Error("这个地址尚无可订阅的配装内容，请让分享者更新配装助手并完成同步。");
+    if (!scenes.length) throw Error("这个分享地址暂无可订阅的配装。");
     return transaction(scope, "readwrite", (rows, store) => {
       const existing = rows.find(row => row.board === board);
       if (existing) return existing;
@@ -128,7 +128,7 @@
     });
   }
   function restore(character, entry) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (!entry || typeof entry.key !== "string" || typeof entry.token !== "string" || !Array.isArray(entry.scenes))
       throw Error("无法恢复这项虚拟配装。");
     const scope = owner(character);
@@ -177,7 +177,7 @@
     }, null, 2);
   }
   async function importBackup(character, text, expected = []) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (typeof text !== "string" || text.length > 5000000) throw Error("备份超过 5 MB，未导入。");
     let data;
     try { data = JSON.parse(text); } catch (_) { throw Error("备份不是有效 JSON，未导入。"); }
@@ -255,7 +255,7 @@
     });
   }
   function update(character, entry, title, snapshot) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const validated = app.Core.validateSnapshot(snapshot), name = app.Core.name(title);
     return transaction(owner(character), "readwrite", (rows, store) => {
       const current = rows.find(row => row.key === entry.key && row.token === entry.token);
@@ -267,7 +267,7 @@
     });
   }
   async function adopt(character, scene, raw, title) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const snapshot = app.Core.validateSnapshot(scene.snapshot);
     if ((snapshot.raw.actionTypeHrid || "") !== (raw.actionTypeHrid || ""))
       throw Error("请选择相同类型的原生配装。");
@@ -279,7 +279,6 @@
     }
     const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: rebound };
     const row = await app.Store.create(ctx, title);
-    app.Cloud.changed(character, raw.id);
     if (typeof BroadcastChannel === "function") {
       const channel = new BroadcastChannel("mwi-layu-loadout-scenes");
       channel.postMessage({ scope: ctx.scope }); channel.close();

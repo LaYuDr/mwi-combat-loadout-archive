@@ -23,7 +23,7 @@
 
 ## 实现与依据
 
-`source/scene_core.js`：`importChoices`、`importSolo`、`exportSimulator`。`source/app.js`：导入角色选择、导出源/目标选择、复制和下载。新功能复用现有存储和身份校验，不修改数据库或云同步协议。
+`source/scene_core.js`：`importChoices`、`importSolo`、`exportSimulator`。`source/app.js`：导入角色选择、导出源/目标选择、复制和下载。新功能复用现有存储和身份校验。
 
 格式依据：
 

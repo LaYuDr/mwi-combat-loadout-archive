@@ -197,8 +197,6 @@
 .mwi-overview-search-input:focus-visible,
 .mwi-overview-button:focus-visible,
 .mwi-overview-fold:focus-visible,
-.mwi-overview-cloud-btn:focus-visible,
-.mwi-overview-cloud-tally:focus-visible,
 .mwi-virtual-pill:focus-visible {
   outline: 2px solid #9ecfff;
   outline-offset: 2px;
@@ -417,86 +415,6 @@
   color: #ffffff;
 }
 
-/* Cloud Icon Trigger & Warning Pill */
-.mwi-overview-cloud-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: .3rem;
-  min-width: 1.8rem;
-  min-height: 1.8rem;
-  padding: .18rem .35rem;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--mwi-text-faint);
-  font: inherit;
-  font-size: .77rem;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color .14s var(--mwi-ease), border-color .14s ease, color .14s ease;
-}
-.mwi-overview-cloud-btn:hover {
-  background: var(--mwi-hover);
-  color: var(--mwi-text);
-}
-.mwi-overview-cloud-icon {
-  width: 15px;
-  height: 15px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  flex: 0 0 auto;
-}
-.mwi-overview-cloud-pip {
-  fill: transparent;
-  stroke: none;
-  transition: fill .14s ease;
-}
-.mwi-overview-cloud-btn[data-state="ok"] { color: var(--mwi-text-muted); }
-.mwi-overview-cloud-btn[data-state="ok"] .mwi-overview-cloud-pip { fill: var(--mwi-ok); }
-.mwi-overview-cloud-btn[data-state="busy"] { color: #8ec5ff; }
-.mwi-overview-cloud-btn[data-state="busy"] .mwi-overview-cloud-pip { fill: #70b7ff; }
-.mwi-overview-cloud-btn[data-state="warn"] .mwi-overview-cloud-pip { fill: var(--mwi-warn); }
-.mwi-overview-cloud-active {
-  background: rgba(76, 99, 196, 0.28);
-  border-color: var(--mwi-accent-line);
-  color: #ffffff;
-}
-.mwi-overview-cloud-btn.mwi-cloud-warning {
-  padding: .18rem .48rem;
-  border-radius: 999px;
-  background: var(--mwi-warn-bg);
-  border-color: var(--mwi-warn-line);
-  color: var(--mwi-warn);
-}
-.mwi-overview-cloud-btn.mwi-cloud-warning:hover {
-  background: rgba(242, 196, 109, 0.18);
-  color: var(--mwi-warn);
-}
-
-.mwi-overview-cloud-tally {
-  display: inline-flex;
-  align-items: center;
-  gap: .3rem;
-  padding: .22rem .58rem;
-  min-height: 1.85rem;
-  border-radius: 999px;
-  border: 1px solid var(--mwi-warn-line);
-  background: var(--mwi-warn-bg);
-  color: var(--mwi-warn);
-  font: inherit;
-  font-size: .8rem;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color .14s var(--mwi-ease);
-}
-.mwi-overview-cloud-tally:hover { background: rgba(242, 196, 109, 0.18); }
-.mwi-overview-cloud.mwi-cloud-warning { color: var(--mwi-warn); }
-
 /* Card Options & Native Slot Grid */
 .mwi-overview-options {
   display: flex;
@@ -624,7 +542,7 @@
   color: var(--mwi-text-muted);
   white-space: nowrap;
 }
-.mwi-virtual-tag.mwi-cloud-warning {
+.mwi-virtual-tag.mwi-virtual-warning {
   background: var(--mwi-warn-bg);
   color: var(--mwi-warn);
 }
@@ -724,7 +642,7 @@
   border-radius: 8px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
 }
-.mwi-virtual-notice.mwi-cloud-warning {
+.mwi-virtual-notice.mwi-virtual-warning {
   color: var(--mwi-warn);
   border-color: var(--mwi-warn-line);
 }
@@ -1273,8 +1191,6 @@
   .mwi-overview-seg-btn,
   .mwi-overview-filter-tab,
   .mwi-overview-fold,
-  .mwi-overview-cloud-btn,
-  .mwi-overview-cloud-tally,
   .mwi-virtual-pill,
   .mwi-draft-slot,
   .mwi-draft-candidate { min-height: 2.5rem; }

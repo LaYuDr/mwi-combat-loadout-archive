@@ -544,7 +544,7 @@
     }
     return contexts;
   }
-  function cloudContext(listLoadouts = true) {
+  function characterContext(listLoadouts = true) {
     let character, dict;
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
@@ -585,10 +585,10 @@
     return "";
   }
   function nativeSnapshot(character, id) {
-    const ctx = cloudContext();
+    const ctx = characterContext();
     if (ctx?.character !== character || ctx.loadouts?.[id]?.id !== id)
       throw Error("当前原生配装尚未完整加载，请稍后重试。");
     return app.Core.snapshot(ctx.loadouts[id]);
   }
-  app.Adapter = Object.freeze({ currentCharacterName, nativeSnapshot, cloudContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
+  app.Adapter = Object.freeze({ currentCharacterName, nativeSnapshot, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
 })(globalThis);

@@ -10,7 +10,7 @@
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
   const markers = new Map(), pickerGuides = new Map();
   let filteredLists = new Map();
-  let menuId = null, pickerHighlights = [], prefilledHighlights = [], activeTab = "scenes", diffOpen = false;
+  let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
   let cachedDiffKey = "", cachedDiff = null, pickerFrame = 0;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-loadout-scenes") : null;
@@ -81,7 +81,6 @@
     markers.clear();
   }
   function detach() {
-    app.Cloud.setActive(null);
     loading++;
     clearTimeout(messageTimer);
     clearHighlights();
@@ -94,7 +93,6 @@
     undo = null;
     confirmation = null;
     diffOpen = false;
-    activeTab = "scenes";
     cachedDiffKey = "";
     cachedDiff = null;
     if (pickerFrame) { cancelAnimationFrame(pickerFrame); pickerFrame = 0; }
@@ -108,7 +106,6 @@
   }
   function notify(ctx) {
     channel?.postMessage({ scope: ctx.scope });
-    app.Cloud.changed(ctx.props.characterInfo.characterID, ctx.raw.id);
   }
   async function reload() {
     const token = ++loading, scope = context?.scope;
@@ -117,7 +114,6 @@
       const result = await Store.list(scope);
       if (token !== loading || context?.scope !== scope) return;
       rows = result;
-      mounted.cloud.update(rows, context);
       if (!selected()) selectedId = null;
       render();
       message(failure, Boolean(failure));
@@ -141,16 +137,6 @@
       if (mounted) render();
     }
     return success;
-  }
-  function setTab(tab, syncOverview = true) {
-    if (!mounted) return;
-    activeTab = tab === "cloud" ? "cloud" : "scenes";
-    mounted.tabScenes.setAttribute("aria-selected", String(activeTab === "scenes"));
-    mounted.tabCloud.setAttribute("aria-selected", String(activeTab === "cloud"));
-    mounted.paneScenes.hidden = activeTab !== "scenes";
-    mounted.paneCloud.hidden = activeTab !== "cloud";
-    setMenu(false);
-    if (syncOverview) context?.setOverviewTab?.(activeTab);
   }
   function setDiffOpen(open) {
     if (!mounted) return;
@@ -193,7 +179,6 @@
     const row = targetRow || (action === "snapshot" ? selected() : activeRows().find(entry => entry.id === menuId) || selected());
     if (!row) return;
     const mode = action === "remove" ? (source || (!mounted.menu.hidden && menuId === row.id ? "menu" : "direct")) : null;
-    if (activeTab !== "scenes") setTab("scenes");
     confirmation = { action, row, source: mode };
     mounted.form.hidden = true;
     closeImportForm();
@@ -261,7 +246,7 @@
     if (!open) mounted.resetBackupOverwrite?.();
     let clearedRemove = false;
     if (open) {
-      const inline = menuId !== null && activeTab === "scenes";
+      const inline = menuId !== null;
       mounted.menu.classList.toggle("menu-inline", inline);
       if (inline) mounted.choices.after(mounted.menu);
       else mounted.header.after(mounted.menu);
@@ -401,7 +386,6 @@
     mounted.overwrite = null;
     mounted.overwriteNote.hidden = true;
     mounted.simulatorExportForm.hidden = true;
-    setTab("scenes");
     confirmation = null;
     setMenu(false);
     closeImportForm();
@@ -414,7 +398,6 @@
     if (busy || failure) return;
     const wasHidden = mounted.importForm.hidden;
     mounted.simulatorExportForm.hidden = true;
-    setTab("scenes");
     confirmation = null;
     setMenu(false);
     mounted.form.hidden = true;
@@ -454,18 +437,7 @@
 
     const section = el("section", null, { "aria-labelledby": "scene-title" });
     const header = el("div", null, { class: "header" });
-    const heading = el("h2", "子方案", { id: "scene-title", class: "sr-only" });
-
-    const tabs = el("div", null, { class: "tabs", role: "tablist", "aria-label": "工作区视图" });
-    const tabScenes = button("子方案", () => setTab("scenes"), {
-      class: "tab", role: "tab", "aria-selected": "true", "data-tab": "scenes"
-    });
-    const tabCloud = button(null, () => setTab("cloud"), {
-      class: "tab", role: "tab", "aria-selected": "false", "data-tab": "cloud"
-    });
-    const tabCloudDot = el("span", null, { class: "tab-dot", hidden: "", "aria-hidden": "true" });
-    tabCloud.append("云同步", tabCloudDot);
-    tabs.append(tabScenes, tabCloud);
+    const heading = el("h2", "子方案", { id: "scene-title" });
 
     const headerActions = el("div", null, { class: "header-actions" });
     const manage = button(null, () => {
@@ -489,7 +461,7 @@
       closeTray.append(svgIcon("close"));
       headerActions.append(closeTray);
     }
-    header.append(heading, tabs, headerActions);
+    header.append(heading, headerActions);
 
     const menu = el("div", null, { id: "scene-menu", class: "menu", hidden: "", "aria-label": "方案与备份操作" });
     const menuContextGroup = el("div", null, { class: "menu-group", hidden: "" });
@@ -518,7 +490,7 @@
       if (busy || failure) return;
       const fresh = currentContext();
       if (fresh.raw.actionTypeHrid !== "/action_types/combat") return;
-      setTab("scenes"); setMenu(false); confirmation = null;
+      setMenu(false); confirmation = null;
       form.hidden = true;
       closeImportForm();
       if (usageBox) usageBox.hidden = true;
@@ -593,7 +565,6 @@
     if (root.__layuUsage_mwi_loadout) {
       usageToggle = button("统计设置", () => {
         setMenu(false);
-        setTab("scenes");
         usageBox.hidden = !usageBox.hidden;
       });
       menuLoadoutRow.append(usageToggle);
@@ -610,8 +581,7 @@
     }
     menu.append(menuContextGroup, menuLoadoutRow, backupNote, file);
 
-    // Tab 1: Scenes workspace
-    const paneScenes = el("div", null, { class: "pane", role: "tabpanel" });
+    const paneScenes = el("div", null, { class: "pane" });
     const choices = el("div", null, { class: "choices", "aria-label": "已保存的子方案" });
     const add = button(null, showNew, { class: "add-btn", "aria-label": "新建子方案", title: "保存当前原生配装为新子方案" });
     add.append(svgIcon("add"), el("span", "新建", { class: "add-label" }));
@@ -1022,25 +992,7 @@
     paneScenes.append(choices, form, importForm, simulatorExportForm, confirm, activeScene);
     if (usageBox) paneScenes.append(usageBox);
 
-    // Tab 2: Cloud Sync workspace
-    const paneCloud = el("div", null, { class: "pane", role: "tabpanel", hidden: "" });
-    const cloud = app.CloudUI.mount(ctx, el, button, (main, copy, choice) => run(async () => {
-      const fresh = currentContext(), ui = mounted;
-      if (fresh.scope !== ctx.scope) throw Error("请在原配装下比较版本。");
-      await Store.resolveConflict(fresh, main, copy, choice);
-      notify(fresh);
-      if (mounted !== ui) return;
-      await reload();
-      if (mounted === ui) message("版本选择已存本机。");
-    }), info => {
-      tabCloudDot.hidden = !info.warning;
-      tabCloudDot.dataset.state = info.warning ? "warn" : "";
-      tabCloud.classList.toggle("has-warning", info.warning);
-    });
-    paneCloud.append(cloud.node);
-
-    app.Cloud.setActive(ctx.props.characterInfo.characterID, ctx.raw.id);
-    section.append(header, menu, paneScenes, paneCloud, notice);
+    section.append(header, menu, paneScenes, notice);
     shadow.append(section);
     if (ctx.sceneMount) ctx.sceneMount.append(host);
     else ctx.details.insertBefore(host, ctx.setup);
@@ -1074,7 +1026,7 @@
     });
 
     mounted = {
-      cloud, host, shadow, header, tabScenes, tabCloud, tabCloudDot, paneScenes, paneCloud,
+      host, shadow, header,
       choices, add, menu, menuContextGroup, menuTargetLabel, menuImportSolo,
       form, name, save, cancelNew, overwriteNote, resetBackupOverwrite,
       activeScene, diffToggle, activeDot, activeName, activeSep, summary, diffCaret, stopDirect,
@@ -1092,8 +1044,6 @@
     undo = null;
     confirmation = null;
     diffOpen = false;
-    setTab(ctx.overviewTab === "cloud" ? "cloud" : "scenes", false);
-    cloud.update(rows);
     render();
     const emptyEl = choices.querySelector(".empty");
     if (emptyEl) emptyEl.textContent = "读取中…";
@@ -1364,12 +1314,9 @@
       }
       const fingerprint = Core.stable(ctx.raw);
       context = ctx;
-      if (ctx.overviewTab && ctx.overviewTab !== activeTab) setTab(ctx.overviewTab, false);
       if (last !== fingerprint || recovered || highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
           [...markers.values()].some(marker => !marker.host.isConnected) || unresolved.some(change => Adapter.target(ctx, change))) {
-        if (last !== fingerprint) app.Cloud?.observeNative?.(ctx.props.characterInfo.characterID, ctx.raw.id, ctx.raw);
-        mounted.cloud.update(rows, ctx);
         last = fingerprint;
         cachedDiffKey = "";
         render();
@@ -1393,14 +1340,6 @@
   }
 
   function start() {
-    app.Cloud.start(scope => {
-      channel?.postMessage({ scope });
-      if (context?.scope === scope) reload();
-    }, (character, id) => {
-      if (mounted && context?.props.characterInfo.characterID === character && context.raw.id === id) {
-        mounted.cloud.update(rows, context);
-      }
-    });
     app.ActionMemory.start();
     app.Overview.start();
     const style = el("style", [
@@ -1437,7 +1376,7 @@
     style.id = "mwi-loadout-scenes-highlight-style";
     document.head.append(style);
     const panelSelector = '[class*="LoadoutsPanel_loadoutsPanel__"]';
-    const ownedSelector = '.mwi-overview-cloud, .mwi-overview-cloud-btn, .mwi-overview-scene-count, [data-mwi-overview-status], #mwi-loadout-scenes-host, #mwi-loadout-scenes-unavailable, [data-mwi-scene-marker], [data-mwi-picker-guide], [data-mwi-trigger-guide]';
+    const ownedSelector = '.mwi-overview-scene-count, [data-mwi-overview-status], #mwi-loadout-scenes-host, #mwi-loadout-scenes-unavailable, [data-mwi-scene-marker], [data-mwi-picker-guide], [data-mwi-trigger-guide]';
     const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "style", "class"] };
     const observer = new MutationObserver(records => {
       const relevant = records.some(record => {

@@ -18,7 +18,7 @@ function device() {
     scopes.set(owner, scenes); return { scenes, changed: [] };
   } } };
   const location = { origin: "https://milkywayidle.com" };
-  vm.runInNewContext(source("action_memory.js") + source("cloud_sync.js"), { MWILoadoutScenes: app, localStorage, location });
+  vm.runInNewContext(source("action_memory.js") + source("share_format.js") + source("cloud_sync.js"), { MWILoadoutScenes: app, localStorage, location });
   let character = 123456;
   const owner = id => location.origin + "|" + character + "|" + id;
   return { data, app, rows: (id = 12) => scopes.get(owner(id)), set: (rows, id = 12) => scopes.set(owner(id), rows),
@@ -65,7 +65,7 @@ test("two devices converge, including existing v1 data, zero selection, branches
 test("reject foreign text and concurrent writes without replacing clipboard contents", async () => {
   const a = device(), {texts, writes, io} = boards(); a.set([row("本机")]);
   for (const invalid of ["shared notes", JSON.stringify({format, version:1, character:77, scenes:[], memories:[]})]) {
-    texts.set("123456loadout12", invalid); await assert.rejects(a.sync(io), /保留原文/); assert.equal(writes.length, 0);
+    texts.set("123456loadout12", invalid); await assert.rejects(a.sync(io), { code: "BOARD_OCCUPIED" }); assert.equal(writes.length, 0);
   }
   let calls = 0;
   await assert.rejects(a.sync(async () => ++calls === 1 ? "" : "new text"), /重新合并/);
@@ -109,7 +109,7 @@ test("independent boards isolate scenes and action memories, including a reassig
   for (const override of [{loadoutId:22}, {scenes:second.scenes}, {memories:[{...bad.memories[0],loadoutId:22}]}]) {
     const foreign = JSON.stringify({...bad,...override});
     texts.set("123456loadout12", foreign);
-    await assert.rejects(b.sync(io), /保留原文/);
+    await assert.rejects(b.sync(io), { code: "BOARD_OCCUPIED" });
     assert.equal(texts.get("123456loadout12"), foreign);
   }
   assert.notEqual(a.app.Cloud.boardName(12,345), a.app.Cloud.boardName(123,45));
@@ -121,7 +121,7 @@ function scheduledDevice() {
   let clock = 0, sequence = 0;
   const document = { hidden:false, addEventListener: (type, fn) => { events[type] = fn; } };
   const navigator = { onLine:true };
-  const app = { Core, Adapter:{cloudContext:() => ({character:71, loadoutIds:ids})},
+  const app = { Core, Adapter:{characterContext:() => ({character:71, loadoutIds:ids})},
     Store:{mergeCloud:async () => ({scenes:[],changed:[]})}, ActionMemory:{mergeCloud:() => []} };
   const ctx = { MWILoadoutScenes:app, location:{origin:"test"}, document, navigator,
     Date:class extends Date { static now() { return clock; } },
@@ -132,7 +132,7 @@ function scheduledDevice() {
       if (text === undefined) return boards.get(name) || "";
       boards.set(name,text);
     } };
-  vm.runInNewContext(source("cloud_sync.js"), ctx);
+  vm.runInNewContext(source("share_format.js") + source("cloud_sync.js"), ctx);
   async function advance(to) {
     while (timers.size) {
       const [id, task] = [...timers.entries()].sort((a,b)=>a[1].time-b[1].time)[0];
@@ -212,7 +212,7 @@ test("occupied boards pause independently until manually checked, and labels rel
   await advance(599999);
   const state = cloud.info(71, 12);
   assert.equal(state.warning, true); assert.equal(state.checked, null); assert.equal(state.kind, "blocked");
-  assert.match(state.detail, /保留原文/);
+  assert.match(state.detail, /不兼容/);
   assert.equal(requests.filter(id => id === "71loadout12").length, 1);
   assert.equal(cloud.info(71, 11).warning, false);
   occupied = false; cloud.request(71, 12);
@@ -318,7 +318,7 @@ test("scheduled native sync detects edits and requires explicit choice for a dif
   const {ctx,advance,boards,cloud} = scheduledDevice(), app = ctx.MWILoadoutScenes;
   const raw = {...row("unused",12).snapshot.raw,name:"当前游戏"};
   app.Adapter.nativeSnapshot = (character,id) => Core.snapshot({...raw,id});
-  app.Adapter.cloudContext = () => ({character:71,loadoutIds:[12],loadouts:{12:raw}});
+  app.Adapter.characterContext = () => ({character:71,loadoutIds:[12],loadouts:{12:raw}});
   ctx.__mwiLoadoutClipboardV2.protocolVersion = 3;
   boards.set("71loadout12",JSON.stringify({format,version:3,character:71,loadoutId:12,scenes:[],memories:[],
     native:{snapshot:Core.snapshot({...raw,name:"另一台设备"}),updatedAt:1}}));
@@ -337,7 +337,7 @@ test("observeNative marks edits pending immediately and coalesces consecutive ed
   const {ctx,advance,boards,cloud,requests} = scheduledDevice(), app = ctx.MWILoadoutScenes;
   let raw = {...row("unused",12).snapshot.raw,name:"初始配装"};
   app.Adapter.nativeSnapshot = (character,id) => Core.snapshot({...raw,id});
-  app.Adapter.cloudContext = () => ({character:71,loadoutIds:[12],loadouts:{12:raw}});
+  app.Adapter.characterContext = () => ({character:71,loadoutIds:[12],loadouts:{12:raw}});
   ctx.__mwiLoadoutClipboardV2.protocolVersion = 3;
   cloud.start(()=>{}); await advance(1000);
   const requestsBefore = requests.length;

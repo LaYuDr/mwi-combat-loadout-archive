@@ -647,72 +647,37 @@ async function main() {
       o.onload({status:200,responseText:text});
     };window.GM_addElement=(p,t,a)=>{const e=Object.assign(document.createElement(t),a);p.append(e);return e};` + read("mwi_combat_loadout_archive.dev.user.js") });
     const dp = await dev.newPage(); await dp.goto(base); await dp.locator("#mwi-loadout-scenes-host").getByRole("heading", { name: "子方案" }).waitFor();
-    await dp.waitForFunction(() => devRequests.includes("https://clipboard.im/api/clipboard/71loadout12"));
     assert.equal(await dp.evaluate(() => devRequests.filter(url => url.startsWith("http://127.0.0.1:4178/runtime.js?")).length), 1);
+    assert.deepEqual(await dp.evaluate(() => devRequests.filter(url => url.startsWith("https://clipboard.im/"))), []);
     await dev.close();
-    // Independent IndexedDB and localStorage per device; only a synthetic
-    // clipboard string crosses contexts. All HTTP traffic is intercepted.
-    const cloudTexts = new Map();
-    async function cloudDevice() {
+    const requestsToClipboard = [];
+    async function localDevice() {
       const c = await browser.newContext();
       await c.route("**/*", route => route.fulfill({ contentType: "text/html", body: fixture }));
-      await c.exposeFunction("mockClipboard", (method, url, payload) => {
-        assert.ok(["https://clipboard.im/api/clipboard/71loadout12", "https://clipboard.im/api/clipboard/71loadout0"].includes(url));
-        if (method === "PUT") cloudTexts.set(url, JSON.parse(payload).text_content);
-        else assert.equal(method, "GET");
-        return { status: 200, responseText: JSON.stringify({ clip_name: url.split("/").pop(),
-          has_password: false, files: [], text_content: cloudTexts.get(url) ?? null }) };
-      });
-      await c.addInitScript({ content: `window.GM_xmlhttpRequest=o=>window.mockClipboard(o.method,o.url,o.data).then(o.onload,o.onerror);` + read("mwi_combat_loadout_archive.user.js") });
+      await c.exposeFunction("recordClipboardRequest", (method, url) => requestsToClipboard.push({ method, url }));
+      await c.addInitScript({ content: `window.GM_xmlhttpRequest=o=>{
+        if (o.url.startsWith("https://clipboard.im/")) window.recordClipboardRequest(o.method,o.url);
+        o.onerror();
+      };` + read("mwi_combat_loadout_archive.user.js") });
       const p = await c.newPage(); await p.goto(base);
-      await p.waitForFunction(() => ["配装已同步", "已核对", "附加记录已同步"].some(label => window.MWILoadoutScenes?.Cloud?.status(71, 12).startsWith(label)));
-      return { c, p, scene: p.locator("#mwi-loadout-scenes-host") };
+      const scene = p.locator("#mwi-loadout-scenes-host");
+      await scene.getByRole("heading", { name: "子方案" }).waitFor();
+      return { c, p, scene };
     }
-    const firstDevice = await cloudDevice();
+    const firstDevice = await localDevice();
+    assert.equal(await firstDevice.scene.getByRole("tab").count(), 0);
+    assert.equal(await firstDevice.p.evaluate(() => typeof MWILoadoutScenes.Cloud), "undefined");
     await firstDevice.scene.getByRole("button", { name: "新建子方案" }).click();
-    await firstDevice.scene.getByLabel("新子方案名称").fill("跨设备方案");
+    await firstDevice.scene.getByLabel("新子方案名称").fill("本机方案");
     await firstDevice.scene.getByRole("button", { name: "保存", exact: true }).click();
-    await firstDevice.scene.locator('.choices [data-scene-id][aria-pressed="true"]').filter({ hasText: "跨设备方案" }).waitFor();
-    await firstDevice.p.waitForFunction(() => ["配装已同步", "附加记录已同步"].some(label => window.MWILoadoutScenes.Cloud.status(71, 12).startsWith(label)));
-    await firstDevice.p.waitForFunction(async () => {
-      const response = await window.mockClipboard("GET", "https://clipboard.im/api/clipboard/71loadout12");
-      return JSON.parse(response.responseText).text_content?.includes("跨设备方案");
-    });
-    const nextDevice = await cloudDevice();
-    await nextDevice.scene.getByRole("button", { name: "跨设备方案", exact: true }).waitFor();
-    await nextDevice.scene.getByRole("tab", { name: /云同步/ }).click();
-    const panel = nextDevice.scene.locator(".cloud-panel");
-    if (await panel.locator(".cloud-tech > summary").count()) await panel.locator(".cloud-tech > summary").click();
-    assert.equal(await panel.locator("a").getAttribute("href"), "https://clipboard.im/71loadout12");
-    await panel.getByText("子方案：1").waitFor();
-    await panel.getByText("行动：0").waitFor();
-    const boardKey = "https://clipboard.im/api/clipboard/71loadout12";
-    const divergent = JSON.parse(cloudTexts.get(boardKey));
-    const savedScene = divergent.scenes[0];
-    await nextDevice.p.evaluate(async () => {
-      const app = window.MWILoadoutScenes, ctx = app.Adapter.current();
-      const [scene] = await app.Store.list(ctx.scope);
-      await app.Store.mutate(ctx, scene, "rename", "本机版本");
-    });
-    divergent.scenes = [{ ...savedScene, name: "另一设备版本", revision: require("node:crypto").randomUUID(),
-      updatedAt: savedScene.updatedAt + 1, ancestors: [savedScene.revision] }];
-    cloudTexts.set(boardKey, JSON.stringify(divergent));
-    await panel.getByRole("button", { name: "立即同步" }).click();
-    await panel.locator(".cloud-versions .cloud-compare").waitFor();
-    await panel.getByRole("button", { name: "仅保留 B" }).click();
-    await panel.getByRole("button", { name: "取消" }).click();
-    assert.equal(await panel.locator(".cloud-versions .cloud-compare").count(), 1);
-    await panel.getByRole("button", { name: "仅保留 B" }).click();
-    await panel.getByRole("button", { name: "确认", exact: true }).click();
-    await nextDevice.scene.getByText("版本选择已存本机。").waitFor();
-    await nextDevice.p.waitForFunction(() => window.MWILoadoutScenes.Cloud.info(71, 12).kind === "ok" &&
-      window.MWILoadoutScenes.Cloud.info(71, 12).conflicts === 0);
-    await firstDevice.p.evaluate(() => window.MWILoadoutScenes.Cloud.request(71, 12));
-    const remaining = JSON.parse(cloudTexts.get(boardKey)).scenes.filter(row => row.removedAt == null);
-    assert.equal(remaining.length, 1);
-    await firstDevice.scene.getByRole("button", {name: remaining[0].name, exact: true}).waitFor();
+    await firstDevice.scene.getByRole("button", { name: "本机方案", exact: true }).waitFor();
+    await firstDevice.p.reload();
+    await firstDevice.scene.getByRole("button", { name: "本机方案", exact: true }).waitFor();
+    const nextDevice = await localDevice();
+    assert.equal(await nextDevice.scene.getByRole("button", { name: "本机方案", exact: true }).count(), 0);
     await nextDevice.c.close(); await firstDevice.c.close();
-    pass("fresh second device automatically restores a scene saved on the first using a synthetic clipboard");
+    assert.deepEqual(requestsToClipboard, []);
+    pass("official build keeps scenes local across reloads and makes no personal clipboard requests");
     const negative = await browser.newContext(); await negative.route("**/*", route => route.fulfill({ contentType: "text/html", body: fixture }));
     await negative.addInitScript({ content: read("mwi_combat_loadout_archive.user.js") }); const np = await negative.newPage(); await np.goto("https://mwi-combatsi-mulator.pages.dev/game");
     assert.equal(await np.locator("#mwi-loadout-scenes-host").count(), 0); await negative.close();

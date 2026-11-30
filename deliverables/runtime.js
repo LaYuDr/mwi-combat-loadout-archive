@@ -946,7 +946,7 @@
     }
     return contexts;
   }
-  function cloudContext(listLoadouts = true) {
+  function characterContext(listLoadouts = true) {
     let character, dict;
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
@@ -987,12 +987,12 @@
     return "";
   }
   function nativeSnapshot(character, id) {
-    const ctx = cloudContext();
+    const ctx = characterContext();
     if (ctx?.character !== character || ctx.loadouts?.[id]?.id !== id)
       throw Error("当前原生配装尚未完整加载，请稍后重试。");
     return app.Core.snapshot(ctx.loadouts[id]);
   }
-  app.Adapter = Object.freeze({ currentCharacterName, nativeSnapshot, cloudContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
+  app.Adapter = Object.freeze({ currentCharacterName, nativeSnapshot, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
 })(globalThis);
 
 // ---- scene_store.js ----
@@ -1248,9 +1248,6 @@
       const updatedAt = Math.max(Date.now(), (previous?.updatedAt || 0) + 1);
       localStorage.setItem(key, JSON.stringify({ version: 1, loadoutId: value, updatedAt }));
       cloudIndex = null;
-      const character = session.controller.props.characterInfo.characterID;
-      app.Cloud?.changed(character, value);
-      if (previous && previous.loadoutId !== value) app.Cloud?.changed(character, previous.loadoutId);
       clearNotice(session);
     } catch (_) { notice(session, "没能记住这次配装。当前选择仍可使用，请检查浏览器存储权限或空间后重新选择。"); }
   }
@@ -1413,20 +1410,19 @@
   app.ActionMemory = Object.freeze({ start, tick, mergeCloud });
 })(globalThis);
 
-// ---- cloud_sync.js ----
+// ---- share_format.js ----
 (function (root) {
   "use strict";
   const app = root.MWILoadoutScenes;
   const format = "mwi-layu-loadouts-cloud";
   const uuid = value => typeof value === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
   const time = value => Number.isSafeInteger(value) && value >= 0;
-  const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
   function scene(row) {
     if (!row || !uuid(row.id) || !uuid(row.revision) || !time(row.createdAt) || !time(row.updatedAt) ||
         !(row.removedAt === null || time(row.removedAt)) || typeof row.name !== "string" ||
-        !(row.ancestors === undefined || Array.isArray(row.ancestors) && row.ancestors.every(uuid))) throw Error("云端子方案格式无效。");
+        !(row.ancestors === undefined || Array.isArray(row.ancestors) && row.ancestors.every(uuid))) throw Error("分享子方案格式无效。");
     const snapshot = app.Core.validateSnapshot(row.snapshot);
-    if (snapshot.raw.id !== row.parentId) throw Error("云端子方案父配装不匹配。");
+    if (snapshot.raw.id !== row.parentId) throw Error("分享子方案父配装不匹配。");
     return { id: row.id, parentId: row.parentId, name: app.Core.name(row.name), revision: row.revision,
       ...(uuid(row.conflictOf) && row.conflictOf !== row.id ? { conflictOf: row.conflictOf } : {}),
       createdAt: row.createdAt, updatedAt: row.updatedAt, removedAt: row.removedAt, snapshot,
@@ -1437,518 +1433,29 @@
         !time(row.loadoutId) || !time(row.updatedAt)) throw Error("行动配装记录无效。");
     return { type: row.type, action: row.action, loadoutId: row.loadoutId, updatedAt: row.updatedAt };
   }
-  const boardName = (character, loadoutId) => character + "loadout" + loadoutId;
   const occupied = message => Object.assign(Error(message), { code: "BOARD_OCCUPIED" });
   function parse(character, loadoutId, text) {
     if (text === "") return { scenes: [], memories: [], native: null };
     let doc;
-    try { if (text.length <= 5000000) doc = JSON.parse(text); } catch (_) { /* Show a recoverable board conflict. */ }
+    try { if (text.length <= 5000000) doc = JSON.parse(text); } catch (_) { /* Report incompatible share content. */ }
     if (doc?.format !== format || ![2, 3].includes(doc.version) || doc.character !== character || doc.loadoutId !== loadoutId ||
-        !Array.isArray(doc.scenes) || !Array.isArray(doc.memories)) throw occupied("剪贴板已有其他内容或版本不兼容，已保留原文。");
+        !Array.isArray(doc.scenes) || !Array.isArray(doc.memories)) throw occupied("剪贴板已有其他内容或版本不兼容。");
     const scenes = doc.scenes.map(scene);
-    if (new Set(scenes.map(row => row.id)).size !== scenes.length) throw Error("云端方案编号重复。");
+    if (new Set(scenes.map(row => row.id)).size !== scenes.length) throw Error("分享方案编号重复。");
     const memories = doc.memories.map(memory);
     if (scenes.some(row => row.parentId !== loadoutId) || memories.some(row => row.loadoutId !== loadoutId)) {
-      throw occupied("剪贴板含其他配装的数据，已保留原文。");
+      throw occupied("剪贴板含其他配装的数据。");
     }
     let native = null;
     if (doc.native != null) {
-      if (doc.version !== 3 || !time(doc.native.updatedAt)) throw occupied("云端原生配装格式无效，已保留原文。");
+      if (doc.version !== 3 || !time(doc.native.updatedAt)) throw occupied("分享中的原生配装格式无效。");
       const snapshot = app.Core.validateSnapshot(doc.native.snapshot);
-      if (!loadoutId || snapshot.raw.id !== loadoutId) throw occupied("云端原生配装编号不匹配，已保留原文。");
+      if (!loadoutId || snapshot.raw.id !== loadoutId) throw occupied("分享中的原生配装编号不匹配。");
       native = { snapshot, updatedAt: doc.native.updatedAt };
     }
     return { scenes, memories, native };
   }
-  function mergeScenes(local, incoming) {
-    const rows = new Map(local.map(row => [row.id, scene(row)]));
-    const copies = [];
-    for (const remote of incoming) {
-      const old = rows.get(remote.id);
-      if (!old) { rows.set(remote.id, remote); continue; }
-      if (old.parentId !== remote.parentId) throw Error("云端方案编号与父配装冲突。");
-      if (old.revision === remote.revision) {
-        if (app.Core.stable({ ...old, ancestors: [], conflictOf: null }) !== app.Core.stable({ ...remote, ancestors: [], conflictOf: null })) throw Error("云端同一版本的内容不一致。");
-        if (old.conflictOf && remote.conflictOf && old.conflictOf !== remote.conflictOf) throw Error("冲突副本的来源不一致。");
-        rows.set(old.id, { ...remote, ...old, ancestors: [...new Set([...old.ancestors, ...remote.ancestors])].sort() });
-        continue;
-      }
-      if (old.ancestors.includes(remote.revision)) continue;
-      if (remote.ancestors.includes(old.revision)) { rows.set(old.id, remote); continue; }
-      const localWins = old.updatedAt > remote.updatedAt || old.updatedAt === remote.updatedAt && old.revision > remote.revision;
-      const [winner, other] = localWins ? [old, remote] : [remote, old];
-      rows.set(winner.id, { ...winner, ancestors: [...new Set([...winner.ancestors, ...other.ancestors, other.revision])].sort() });
-      if (other.removedAt == null || winner.removedAt == null) copies.push({ ...other, conflictOf: winner.id, id: other.revision, name: other.name.slice(0, 50) + "（冲突副本）" });
-    }
-    for (const copy of copies) if (!rows.has(copy.id)) rows.set(copy.id, copy);
-    return [...rows.values()].sort((a, b) => order(a.id, b.id));
-  }
-  function conflictPairs(rows) {
-    const byId = new Map(rows.map(row => [row.id, row]));
-    const pairs = [];
-    // Older boards identified a copy by its revision-derived ID and suffix.
-    const legacy = new Map(rows.filter(row => !row.conflictOf && row.removedAt == null &&
-      row.name.endsWith("（冲突副本）")).map(row => [row.id, row]));
-    for (const row of rows) {
-      if (row.conflictOf) {
-        const main = byId.get(row.conflictOf);
-        if (main && main.parentId === row.parentId && main.ancestors?.includes(row.id)) pairs.push([main, row]);
-      }
-      if (!legacy.size) continue;
-      for (const revision of row.ancestors || []) {
-        const copy = legacy.get(revision);
-        if (copy && copy !== row && copy.parentId === row.parentId) {
-          pairs.push([row, copy]); legacy.delete(revision);
-        }
-      }
-    }
-    return pairs;
-  }
-  async function synchronize(character, loadoutId, io, current, refresh) {
-    const check = () => { if (current() !== character) throw Error("角色已切换。"); };
-    const name = boardName(character, loadoutId);
-    const owner = location.origin + "|" + character;
-    check();
-    const before = await io(name);
-    check();
-    const remote = parse(character, loadoutId, before);
-    const b = board(character, loadoutId);
-    const localNative = loadoutId && app.Adapter?.nativeSnapshot ? app.Adapter.nativeSnapshot(character, loadoutId) : null;
-    const localKey = localNative ? app.Core.stable(localNative) : null;
-    const remoteKey = remote.native ? app.Core.stable(remote.native.snapshot) : null;
-    // Do not let an unchanged/stale game tab replace another device's published configuration.
-    // A fresh client with differing data requires an explicit choice in the cloud panel.
-    const canPublish = localNative && (!remote.native || localKey === remoteKey || b.forceNative === localKey ||
-      b.localBaseline != null && localKey !== b.localBaseline && remoteKey === b.remoteBaseline);
-    const native = canPublish && localKey !== remoteKey ? { snapshot: localNative, updatedAt: Date.now() } : remote.native;
-    const { scenes, changed } = loadoutId === 0 ? { scenes: [], changed: [] } : await app.Store.mergeCloud(owner, loadoutId, remote.scenes, mergeScenes);
-    for (const scope of changed) refresh(scope);
-    check();
-    const memories = app.ActionMemory.mergeCloud(character, loadoutId, remote.memories).map(memory);
-    const counts = { nativeAvailable: Boolean(native), nativeMismatch: Boolean(native && localNative && app.Core.stable(native.snapshot) !== localKey),
-      sceneCount: scenes.filter(row => row.removedAt == null).length,
-      memoryCount: memories.length, conflicts: conflictPairs(scenes).length };
-    const complete = () => {
-      b.localBaseline = localKey; b.remoteBaseline = native ? app.Core.stable(native.snapshot) : null;
-      b.nativeSnapshot = native?.snapshot || null;
-      if (b.forceNative === localKey) b.forceNative = null;
-      return counts;
-    };
-    if (!before && !native && !scenes.length && !memories.length) return complete();
-    const text = JSON.stringify({ format, version: native || JSON.parse(before || "null")?.version === 3 ? 3 : 2,
-      character, loadoutId, scenes, memories, ...(native ? { native } : {}) });
-    if (text.length > 5000000) throw Error("配装数据超出同步大小限制。");
-    if (text === before) return complete();
-    if (await io(name) !== before) throw Error("另一台设备刚刚更新，稍后会重新合并。");
-    check();
-    if (localNative && app.Core.stable(app.Adapter.nativeSnapshot(character, loadoutId)) !== localKey)
-      throw Error("原生配装刚刚变化，稍后会重新读取并同步。");
-    await io(name, text);
-    if (await io(name) !== text) throw Error("写入后未能核对云端内容，稍后重试。");
-    return complete();
-  }
-
-  const activeInterval = 30000, otherInterval = 300000;
-  const boards = new Map(), urgent = new Set(), routine = new Set(), nativeTimers = new Map();
-  let timer, running = null, active = null, refreshScope, onStatus;
-  const watchers = new Map();
-  function subscribe(character, id, listener) {
-    const key = boardName(character, id);
-    if (!watchers.has(key)) watchers.set(key, new Set());
-    const group = watchers.get(key);
-    group.add(listener);
-    return () => { group.delete(listener); if (!group.size) watchers.delete(key); };
-  }
-  function emit(b) {
-    onStatus?.(b.character, b.loadoutId, b.status);
-    watchers.get(boardName(b.character, b.loadoutId))?.forEach(listener => listener());
-  }
-  const online = () => root.navigator?.onLine !== false;
-  function board(character, loadoutId) {
-    const name = boardName(character, loadoutId);
-    if (!boards.has(name)) boards.set(name, { character, loadoutId, kind: "waiting", status: "等待同步", checked: null, sceneCount: null, memoryCount: null, conflicts: 0, last: null, retryAt: 0, failures: 0, dirty: false });
-    return boards.get(name);
-  }
-  function report(b, text, kind) {
-    if (b.status === text && b.kind === kind) return;
-    b.status = text; b.kind = kind;
-    emit(b);
-  }
-  function kick() {
-    if (!timer && !running && online()) timer = setTimeout(drain, 250);
-  }
-  function enqueue(b, priority) {
-    if (priority) { routine.delete(b); urgent.add(b); }
-    else if (running !== b && !urgent.has(b)) routine.add(b);
-    kick();
-  }
-  function changed(character, loadoutId) {
-    if (!Number.isSafeInteger(character) || character <= 0 || !time(loadoutId)) return;
-    const b = board(character, loadoutId);
-    b.dirty = true;
-    if (b.kind === "blocked" || b.kind === "setup") return;
-    report(b, online() ? "已存本机，待上传" : "已存本机，等待联网", "pending");
-    enqueue(b, true);
-  }
-  function observeNative(character, loadoutId, raw) {
-    if (!Number.isSafeInteger(character) || character <= 0 || !Number.isSafeInteger(loadoutId) || loadoutId <= 0 || !raw) return;
-    const b = board(character, loadoutId);
-    if (b.lastRawRef === raw) return;
-    b.lastRawRef = raw;
-    let key;
-    try { key = app.Core.stable(raw); } catch (_) { return; }
-    if (b.observedNative == null) { b.observedNative = key; return; }
-    if (key === b.observedNative) return;
-    b.observedNative = key;
-    b.dirty = true;
-    if (b.kind === "blocked" || b.kind === "setup") return;
-    report(b, online() ? "已存本机，待上传" : "已存本机，等待联网", "pending");
-    const name = boardName(character, loadoutId);
-    clearTimeout(nativeTimers.get(name));
-    nativeTimers.set(name, setTimeout(() => {
-      nativeTimers.delete(name);
-      if (b.dirty && b.kind !== "blocked" && b.kind !== "setup") enqueue(b, true);
-    }, 1500));
-  }
-  function request(character, loadoutId) {
-    const b = board(character, loadoutId);
-    if (running !== b && online()) enqueue(b, true);
-  }
-  function publishCurrent(character, loadoutId) {
-    const b = board(character, loadoutId);
-    b.forceNative = app.Core.stable(app.Adapter.nativeSnapshot(character, loadoutId));
-    changed(character, loadoutId);
-  }
-  function setActive(character, loadoutId) {
-    active = character == null ? null : board(character, loadoutId);
-    if (active && active.kind !== "blocked" && active.kind !== "setup" && !active.retryAt && (active.last === null || Date.now() - active.last >= activeInterval)) {
-      enqueue(active, true);
-    }
-  }
-  async function drain() {
-    timer = null;
-    while (online()) {
-      const b = urgent.values().next().value || (!document.hidden && routine.values().next().value);
-      if (!b) break;
-      running = b;
-      urgent.delete(b); routine.delete(b);
-      const wasDirty = b.dirty;
-      try {
-        const current = () => app.Adapter.cloudContext(false)?.character;
-        if (current() !== b.character) continue;
-        b.last = Date.now();
-        b.dirty = false;
-        report(b, wasDirty ? "正在同步本机修改…" : "正在核对…", "busy");
-        const io = root.__mwiLoadoutClipboardV2;
-        if (typeof io !== "function" || app.Adapter.nativeSnapshot && io.protocolVersion !== 3)
-          throw Object.assign(Error("云同步接口需要更新，请更新已安装的配装助手或开发加载器，再刷新游戏页面。"), { code: "BRIDGE_MISSING" });
-        const counts = await synchronize(b.character, b.loadoutId, io, current, refreshScope);
-        b.failures = 0; b.retryAt = 0;
-        Object.assign(b, counts, { checked: Date.now() });
-        if (!b.dirty) report(b, counts.nativeMismatch ? "原生配装与云端不同" : counts.nativeAvailable ? "配装已同步" :
-          counts.sceneCount || counts.memoryCount ? "附加记录已同步 · 尚无配装快照" : "已核对 · 无附加记录", "ok");
-      } catch (error) {
-        b.retryAt = Date.now() + Math.min(otherInterval, activeInterval * 2 ** Math.min(b.failures++, 4));
-        const setup = error.code === "BRIDGE_MISSING";
-        const blocked = setup || error.code === "BOARD_OCCUPIED";
-        const editedDuringSync = b.dirty;
-        b.dirty ||= wasDirty;
-        if (blocked) { urgent.delete(b); routine.delete(b); }
-        if (blocked || !editedDuringSync) report(b, error.message, setup ? "setup" : blocked ? "blocked" : "error");
-      } finally { running = null; }
-    }
-  }
-  function start(refresh, statusChanged) {
-    refreshScope = refresh; onStatus = statusChanged;
-    let poll, scanning = false;
-    async function scan() {
-      if (scanning) return;
-      clearTimeout(poll);
-      if (document.hidden || !online()) return;
-      scanning = true;
-      let delay = activeInterval;
-      try {
-        const ctx = app.Adapter.cloudContext();
-        if (!ctx?.loadoutIds) delay = 3000;
-        else {
-          const now = Date.now();
-          for (const id of [...ctx.loadoutIds, 0]) {
-            const b = board(ctx.character, id);
-            if (b.kind === "blocked" || b.kind === "setup") continue;
-            if (id && ctx.loadouts?.[id]) {
-              const key = app.Core.stable(ctx.loadouts[id]);
-              const edited = b.observedNative != null && key !== b.observedNative;
-              b.observedNative = key;
-              if (edited) changed(ctx.character, id);
-            }
-            const due = b.retryAt || (b.last === null ? now : b.last + (active === b ? activeInterval : otherInterval));
-            if (now >= due) enqueue(b, (active === b || b.dirty) && running !== b);
-            else delay = Math.min(delay, Math.max(500, due - now));
-          }
-        }
-      } catch (_) { delay = 3000; }
-      finally { scanning = false; poll = setTimeout(scan, delay); }
-    }
-    function resume() {
-      if (urgent.size || !document.hidden && routine.size) kick();
-      scan();
-    }
-    document.addEventListener("visibilitychange", resume);
-    const connectivityChanged = () => {
-      for (const b of boards.values()) emit(b);
-    };
-    root.addEventListener("offline", connectivityChanged);
-    root.addEventListener("online", () => {
-      connectivityChanged();
-      for (const b of boards.values()) if (b.retryAt && b.kind !== "blocked" && b.kind !== "setup") {
-        b.retryAt = 0; b.last = null;
-        if (b.dirty) enqueue(b, true);
-      }
-      resume();
-    });
-    scan();
-  }
-  function info(character, id) {
-    const b = board(character, id);
-    let label = b.status;
-    if (b.kind === "setup") label = "需要更新加载器";
-    else if (b.kind === "blocked") label = "同步已暂停";
-    else if (!online()) label = b.dirty ? "已存本机，等待联网" : "离线";
-    else if (b.kind === "error") label = b.dirty ? "已存本机，待重试" : "同步待重试";
-    else if (b.conflicts && b.kind === "ok") label = "有版本待比较";
-    return { label, kind: b.kind, detail: b.status, checked: b.checked, sceneCount: b.sceneCount,
-      nativeAvailable: b.nativeAvailable, nativeMismatch: b.nativeMismatch, nativeSnapshot: b.nativeSnapshot,
-      memoryCount: b.memoryCount, conflicts: b.conflicts, offline: !online(),
-      warning: Boolean(b.nativeMismatch || b.conflicts || b.kind === "setup" || b.kind === "blocked" || b.kind === "error" || (!online() && b.dirty)) };
-  }
-  app.Cloud = Object.freeze({ subscribe, info, conflictPairs, changed, observeNative, request, publishCurrent, setActive, start, synchronize, boardName, parse, mergeScenes,
-    status: (character, loadoutId) => boards.get(boardName(character, loadoutId))?.status || "等待同步" });
-})(globalThis);
-
-// ---- cloud_ui.js ----
-(function (root) {
-  "use strict";
-  const app = root.MWILoadoutScenes;
-  function formatTime(ts) {
-    const date = new Date(ts);
-    const pad = n => String(n).padStart(2, "0");
-    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  }
-  function mount(ctx, el, button, resolve, onStateChange) {
-    const character = ctx.props.characterInfo.characterID, id = ctx.raw.id;
-    const board = app.Cloud.boardName(character, id), url = "https://clipboard.im/" + board;
-    const node = el("div", null, { class: "cloud-panel" });
-
-    const top = el("div", null, { class: "cloud-head" });
-    const statusWrap = el("div", null, { class: "cloud-status" });
-    const dot = el("span", null, { class: "cloud-dot", "aria-hidden": "true" });
-    const statusText = el("span", "", { class: "cloud-status-text" });
-    statusWrap.append(dot, statusText);
-
-    const sync = button("立即同步", () => app.Cloud.request(character, id), { class: "compact-btn" });
-    let copyTimer = null, feedbackTimer = null;
-    function showFeedback(text, isError = false) {
-      clearTimeout(feedbackTimer);
-      feedback.textContent = text;
-      feedback.classList.toggle("is-error", isError);
-      feedback.hidden = !text;
-      if (text) feedbackTimer = setTimeout(() => { feedback.hidden = true; }, isError ? 3600 : 2400);
-    }
-    const copy = button("复制地址", async () => {
-      try {
-        await navigator.clipboard.writeText(url);
-        clearTimeout(copyTimer);
-        copy.textContent = "已复制";
-        copy.classList.add("is-copied");
-        copyTimer = setTimeout(() => {
-          copy.textContent = "复制地址";
-          copy.classList.remove("is-copied");
-        }, 1800);
-      } catch (_) {
-        showFeedback("请手动复制下方地址。", true);
-      }
-    }, { class: "compact-btn ghost-btn copy-btn" });
-    const controls = el("div", null, { class: "cloud-actions" });
-    controls.append(sync, copy);
-    top.append(statusWrap, controls);
-
-    const note = el("p", "", { class: "cloud-note", hidden: "" });
-    const feedback = el("p", "", { role: "status", class: "cloud-feedback", hidden: "" });
-
-    const stats = el("div", null, { class: "cloud-stats", "aria-label": "同步概览" });
-    const nativeStat = el("span", "", { class: "cloud-stat" });
-    const sceneStat = el("span", "", { class: "cloud-stat" });
-    const memoryStat = el("span", "", { class: "cloud-stat" });
-    const checkedStat = el("span", "", { class: "cloud-stat cloud-stat-time" });
-    stats.append(nativeStat, sceneStat, memoryStat, checkedStat);
-
-    const nativeConflict = el("div", null, { class: "cloud-compare cloud-compare-alert", hidden: "" });
-    const nativeTitle = el("p", "当前游戏配装与云端不一致（已保留云端）", { class: "cloud-compare-title" });
-    const nativeDetails = el("details", null, { class: "cloud-diff-box" });
-    const nativeDiff = el("ul", null, { class: "cloud-diff" });
-    nativeDetails.append(el("summary", "查看差异"), nativeDiff);
-    const nativeConfirm = el("div", null, { class: "cloud-confirm", hidden: "" });
-    const nativeConfirmActions = el("div", null, { class: "cloud-actions" });
-    nativeConfirmActions.append(
-      button("取消", () => { nativeConfirm.hidden = true; nativeChoiceRow.hidden = false; }, { class: "compact-btn" }),
-      button("确认更新分享", () => {
-        try {
-          app.Cloud.publishCurrent(character, id);
-          nativeConfirm.hidden = true;
-          nativeChoiceRow.hidden = false;
-        } catch (error) {
-          showFeedback(error.message, true);
-        }
-      }, { class: "compact-btn primary" })
-    );
-    nativeConfirm.append(el("p", "确认用当前游戏配装覆盖云端分享？订阅者将收到这份配置。"), nativeConfirmActions);
-    const nativeChoiceRow = el("div", null, { class: "cloud-actions" });
-    let adoptTimer = null;
-    const adoptCloudBtn = button("云端存为子方案", async () => {
-      try {
-        const snapshot = app.Cloud.info(character, id).nativeSnapshot;
-        if (!snapshot) throw Error("暂无云端配装内容，请先核对。");
-        await app.Virtual.adopt(character, { snapshot }, ctx.raw, "云端 · " + snapshot.raw.name.slice(0, 50));
-        clearTimeout(adoptTimer);
-        adoptCloudBtn.textContent = "已存为子方案";
-        adoptCloudBtn.classList.add("is-copied");
-        adoptTimer = setTimeout(() => {
-          adoptCloudBtn.textContent = "云端存为子方案";
-          adoptCloudBtn.classList.remove("is-copied");
-        }, 1800);
-      } catch (error) {
-        showFeedback(error.message, true);
-      }
-    }, { class: "compact-btn" });
-    nativeChoiceRow.append(
-      button("用当前覆盖云端", () => { nativeChoiceRow.hidden = true; nativeConfirm.hidden = false; }, { class: "compact-btn" }),
-      adoptCloudBtn
-    );
-    nativeConflict.append(nativeTitle, nativeDetails, nativeChoiceRow, nativeConfirm);
-
-    const versions = el("div", null, { class: "cloud-versions" });
-
-    const tech = el("div", null, { class: "cloud-tech cloud-tech-body" });
-    const linkRow = el("div", null, { class: "cloud-link-row" });
-    const link = el("a", board, { href: url, target: "_blank", rel: "noopener noreferrer", title: "打开分享地址" });
-    linkRow.append(el("span", "分享地址：", { class: "muted" }), link);
-    tech.append(linkRow, el("p", "可订阅配装及子方案，持有链接者可读写。", { class: "cloud-privacy" }));
-
-    node.append(top, note, feedback, stats, nativeConflict, versions, tech);
-
-    function comparison(main, copyRow) {
-      const view = el("details", null, { class: "cloud-compare", open: "" });
-      const toggle = el("summary", "版本冲突 · " + main.name);
-      view.append(toggle);
-      let built = false;
-      function build() {
-        if (built) return;
-        built = true;
-        const names = el("dl", null, { class: "cloud-facts" });
-        for (const [label, row] of [["版本 A", main], ["版本 B", copyRow]]) {
-          names.append(el("dt", label), el("dd", row.name + (row.removedAt != null ? " · 已移除" : "") +
-            " · " + new Date(row.updatedAt).toLocaleString()));
-        }
-        view.append(names);
-        const list = el("ul", null, { class: "cloud-diff", "aria-label": "版本 A 到版本 B 的差异" });
-        try {
-          for (const diff of app.Core.diff(main.snapshot.raw, copyRow.snapshot)) {
-            const li = el("li", null);
-            li.append(el("strong", diff.label), el("div", "A · " + app.Adapter.describe(ctx, diff, diff.from)),
-              el("div", "B · " + app.Adapter.describe(ctx, diff, diff.to)));
-            list.append(li);
-          }
-          view.append(list.childElementCount ? list : el("p", "两个版本的配装项目一致。", { class: "muted" }));
-        } catch (error) { view.append(el("p", error.message)); }
-        const choices = el("div", null, { class: "cloud-actions" });
-        const confirmation = el("div", null, { class: "cloud-confirm", hidden: "" });
-        const prompt = el("p", ""), actions = el("div", null, { class: "cloud-actions" });
-        let choice, trigger;
-        const commit = button("确认", () => resolve(main, copyRow, choice), { class: "compact-btn primary" });
-        const cancel = button("取消", () => { confirmation.hidden = true; choices.hidden = false; trigger.focus(); }, { class: "compact-btn" });
-        confirmation.addEventListener("keydown", event => {
-          if (event.key === "Escape") { event.stopPropagation(); cancel.click(); }
-        });
-        actions.append(cancel, commit); confirmation.append(prompt, actions);
-        for (const [key, label] of [["both", "保留两份"], ["a", "仅保留 A"], ["b", "仅保留 B"]]) {
-          const btn = button(label, () => {
-            if (key === "both") { resolve(main, copyRow, key); return; }
-            choice = key; trigger = btn; choices.hidden = true; confirmation.hidden = false;
-            prompt.textContent = "确认" + label + "？另一版本将被移除并同步到其他设备。";
-            cancel.focus();
-          }, { class: "compact-btn" });
-          choices.append(btn);
-        }
-        view.append(choices, confirmation);
-      }
-      build();
-      return view;
-    }
-
-    let lastRows, pairs = [], signature = "", nativeSignature = "";
-    nativeDetails.addEventListener("toggle", () => { if (lastRows) update(lastRows); });
-
-    function update(rows, freshContext) {
-      if (freshContext?.scope === ctx.scope) ctx = freshContext;
-      const state = app.Cloud.info(character, id);
-      if (rows !== lastRows) { pairs = app.Cloud.conflictPairs(rows); lastRows = rows; }
-      const warning = Boolean(state.warning || pairs.length);
-      let label = warning ? state.label : "";
-      if (pairs.length) {
-        const pending = pairs.length + " 组版本待比较";
-        label = state.kind === "ok" && !state.offline ? pending : state.label + " · " + pending;
-      }
-      const busy = state.kind === "busy" || state.kind === "pending";
-      if (statusText.textContent !== label) statusText.textContent = label;
-      statusWrap.hidden = !warning;
-      statusWrap.classList.toggle("cloud-warning", warning);
-      dot.dataset.state = warning ? "warn" : "idle";
-
-      note.textContent = state.kind === "setup" || state.kind === "blocked" || state.kind === "error" ? state.detail :
-        state.offline ? "离线修改已存本机，联网后自动同步。" :
-        pairs.length ? pairs.length + " 组冲突待处理，两个版本均已保留。" : "";
-      note.hidden = !note.textContent;
-
-      nativeStat.textContent = state.nativeMismatch ? "原生：待确认" : "";
-      nativeStat.hidden = !nativeStat.textContent;
-      sceneStat.textContent = state.sceneCount == null ? "" : `子方案：${state.sceneCount}`;
-      sceneStat.hidden = !sceneStat.textContent;
-      memoryStat.textContent = state.memoryCount == null ? "" : `行动：${state.memoryCount}`;
-      memoryStat.hidden = !memoryStat.textContent;
-      checkedStat.textContent = "";
-      checkedStat.hidden = true;
-      checkedStat.removeAttribute("title");
-      stats.hidden = nativeStat.hidden && sceneStat.hidden && memoryStat.hidden;
-
-      nativeConflict.hidden = !state.nativeMismatch;
-      if (state.nativeMismatch && nativeDetails.open) {
-        const key = app.Core.stable([ctx.raw, state.nativeSnapshot]);
-        if (key !== nativeSignature) {
-          nativeSignature = key;
-          try {
-            const differences = app.Core.diff(ctx.raw, state.nativeSnapshot);
-            nativeDiff.replaceChildren(...differences.map(diff => el("li", diff.label + "：当前 " +
-              app.Adapter.describe(ctx, diff, diff.from) + " → 云端 " + app.Adapter.describe(ctx, diff, diff.to))));
-            if (!differences.length) nativeDiff.append(el("li", "装备项目一致，名称或其他原生配置字段不同。"));
-          } catch (error) { nativeDiff.replaceChildren(el("li", error.message)); }
-        }
-      }
-
-      sync.disabled = state.offline || state.kind === "busy";
-      sync.textContent = state.kind === "setup" || state.kind === "blocked" || state.kind === "error" ? "重新检查" : "立即同步";
-
-      const key = pairs.map(([a, b]) => [a.id, a.revision, b.id, b.revision].join("/")).join("|");
-      if (key !== signature) {
-        const restoreFocus = versions.contains(node.getRootNode().activeElement);
-        versions.replaceChildren(...pairs.map(([a, b]) => comparison(a, b)));
-        signature = key;
-        if (restoreFocus) sync.focus();
-      }
-      onStateChange?.({ warning, busy, label, conflicts: pairs.length, nativeMismatch: Boolean(state.nativeMismatch) });
-    }
-    return { node, update };
-  }
-  app.CloudUI = Object.freeze({ mount });
+  app.ShareFormat = Object.freeze({ format, parse, scene, memory, time });
 })(globalThis);
 
 // ---- virtual_loadouts.js ----
@@ -2014,10 +1521,10 @@
   const owner = character => location.origin + "|" + character;
   const list = character => transaction(owner(character), "readonly", rows => rows);
   async function read(board) {
-    const parsed = source(board), io = root.__mwiLoadoutClipboardV2;
+    const parsed = source(board), io = root.__mwiLoadoutReadShare;
     if (typeof io !== "function") throw Error("请更新开发加载器后刷新游戏页面。");
     const text = await io(parsed.board); // Subscriptions always read, never write to the author's board.
-    const doc = app.Cloud.parse(parsed.character, parsed.loadoutId, text);
+    const doc = app.ShareFormat.parse(parsed.character, parsed.loadoutId, text);
     const scenes = doc.scenes.filter(row => row.removedAt == null);
     if (doc.native) scenes.unshift({ id: "native:" + parsed.loadoutId, name: "当前配装 · " + doc.native.snapshot.raw.name,
       snapshot: doc.native.snapshot, updatedAt: doc.native.updatedAt, native: true });
@@ -2026,7 +1533,7 @@
   async function subscribe(character, input) {
     const { board } = source(input), scope = owner(character);
     const scenes = await read(board);
-    if (!scenes.length) throw Error("这个地址尚无可订阅的配装内容，请让分享者更新配装助手并完成同步。");
+    if (!scenes.length) throw Error("这个分享地址暂无可订阅的配装。");
     return transaction(scope, "readwrite", (rows, store) => {
       const existing = rows.find(row => row.board === board);
       if (existing) return existing;
@@ -2082,7 +1589,7 @@
     });
   }
   function restore(character, entry) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (!entry || typeof entry.key !== "string" || typeof entry.token !== "string" || !Array.isArray(entry.scenes))
       throw Error("无法恢复这项虚拟配装。");
     const scope = owner(character);
@@ -2131,7 +1638,7 @@
     }, null, 2);
   }
   async function importBackup(character, text, expected = []) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (typeof text !== "string" || text.length > 5000000) throw Error("备份超过 5 MB，未导入。");
     let data;
     try { data = JSON.parse(text); } catch (_) { throw Error("备份不是有效 JSON，未导入。"); }
@@ -2209,7 +1716,7 @@
     });
   }
   function update(character, entry, title, snapshot) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const validated = app.Core.validateSnapshot(snapshot), name = app.Core.name(title);
     return transaction(owner(character), "readwrite", (rows, store) => {
       const current = rows.find(row => row.key === entry.key && row.token === entry.token);
@@ -2221,7 +1728,7 @@
     });
   }
   async function adopt(character, scene, raw, title) {
-    if (app.Adapter.cloudContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const snapshot = app.Core.validateSnapshot(scene.snapshot);
     if ((snapshot.raw.actionTypeHrid || "") !== (raw.actionTypeHrid || ""))
       throw Error("请选择相同类型的原生配装。");
@@ -2233,7 +1740,6 @@
     }
     const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: rebound };
     const row = await app.Store.create(ctx, title);
-    app.Cloud.changed(character, raw.id);
     if (typeof BroadcastChannel === "function") {
       const channel = new BroadcastChannel("mwi-layu-loadout-scenes");
       channel.postMessage({ scope: ctx.scope }); channel.close();
@@ -3372,7 +2878,7 @@
 
         const adoptDrawer = this.state.adoptOpen && scene && h("div", { className: "mwi-virtual-drawer" },
           !choices.length
-            ? h("p", { className: "mwi-cloud-warning mwi-virtual-hint" }, "当前角色没有同类型的原生配装。")
+            ? h("p", { className: "mwi-virtual-warning mwi-virtual-hint" }, "当前角色没有同类型的原生配装。")
             : h("form", { className: "mwi-virtual-adopt-form", onSubmit: adoptSubmit },
                 h("div", { className: "mwi-virtual-adopt-fields" },
                   h("select", {
@@ -3504,7 +3010,7 @@
                 nativeIcons?.[scene?.snapshot.raw.actionTypeHrid || ""],
                 h("span", { className: "mwi-overview-name" }, title),
                 (entry.error || board) && h("span", {
-                  className: "mwi-virtual-tag" + (entry.error ? " mwi-cloud-warning" : "")
+                  className: "mwi-virtual-tag" + (entry.error ? " mwi-virtual-warning" : "")
                 }, entry.error ? "缓存" : "订阅"))),
             h("div", { className: "mwi-overview-card-actions" },
               scene && !board && btn("编辑", () => this.props.onEdit(entry, scene), "mwi-overview-scenes-btn"),
@@ -3536,7 +3042,7 @@
             shareDrawer,
             this.state.notice && h("p", {
               role: "status",
-              className: "mwi-virtual-notice" + (this.state.noticeError ? " mwi-cloud-warning" : "")
+              className: "mwi-virtual-notice" + (this.state.noticeError ? " mwi-virtual-warning" : "")
             }, this.state.notice),
             scene
               ? h(Snapshot, { snapshot: scene.snapshot, nativeProps, getCatalog: this.props.getCatalog })
@@ -3672,7 +3178,7 @@
       };
       saveDraft = async (title, snapshot, asNew = false, expected = null) => {
         const { owner } = this.props, editor = this.state.editor;
-        if (app.Adapter.cloudContext(false)?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
+        if (app.Adapter.characterContext(false)?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
         if (editor.entry && !asNew) await app.Virtual.update(owner, editor.entry, title, snapshot);
         else await app.Virtual.save(owner, title, snapshot, expected);
         app.VirtualDraft?.clearDraft?.(owner);
@@ -3714,7 +3220,7 @@
         const key = this.props.owner + "|" + this.state.importText;
         const expected = this.state.importOverwrite?.key === key ? this.state.importOverwrite.existing : null;
         try {
-          if (app.Adapter.cloudContext(false)?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
+          if (app.Adapter.characterContext(false)?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
           const text = this.state.importText;
           let parsedJson = null;
           try { parsedJson = JSON.parse(text); } catch (_) { /* Validated below. */ }
@@ -3868,7 +3374,7 @@
 
           notice && h("p", {
             role: "status",
-            className: "mwi-virtual-notice mwi-virtual-panel-notice" + (noticeError ? " mwi-cloud-warning" : "")
+            className: "mwi-virtual-notice mwi-virtual-panel-notice" + (noticeError ? " mwi-virtual-warning" : "")
           }, notice),
           loading && h("p", { className: "mwi-virtual-empty" }, "读取中…"),
           entries.length > 0 && h("div", { className: "mwi-virtual-grid" }, entries.map(entry =>
@@ -3892,7 +3398,7 @@
 (function (root) {
   "use strict";
   const app = root.MWILoadoutScenes;
-  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-overview-cloud-btn:focus-visible,\n.mwi-overview-cloud-tally:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Cloud Icon Trigger & Warning Pill */\n.mwi-overview-cloud-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  min-width: 1.8rem;\n  min-height: 1.8rem;\n  padding: .18rem .35rem;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--mwi-text-faint);\n  font: inherit;\n  font-size: .77rem;\n  font-weight: 500;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s ease, color .14s ease;\n}\n.mwi-overview-cloud-btn:hover {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-overview-cloud-icon {\n  width: 15px;\n  height: 15px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.5;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  flex: 0 0 auto;\n}\n.mwi-overview-cloud-pip {\n  fill: transparent;\n  stroke: none;\n  transition: fill .14s ease;\n}\n.mwi-overview-cloud-btn[data-state=\"ok\"] { color: var(--mwi-text-muted); }\n.mwi-overview-cloud-btn[data-state=\"ok\"] .mwi-overview-cloud-pip { fill: var(--mwi-ok); }\n.mwi-overview-cloud-btn[data-state=\"busy\"] { color: #8ec5ff; }\n.mwi-overview-cloud-btn[data-state=\"busy\"] .mwi-overview-cloud-pip { fill: #70b7ff; }\n.mwi-overview-cloud-btn[data-state=\"warn\"] .mwi-overview-cloud-pip { fill: var(--mwi-warn); }\n.mwi-overview-cloud-active {\n  background: rgba(76, 99, 196, 0.28);\n  border-color: var(--mwi-accent-line);\n  color: #ffffff;\n}\n.mwi-overview-cloud-btn.mwi-cloud-warning {\n  padding: .18rem .48rem;\n  border-radius: 999px;\n  background: var(--mwi-warn-bg);\n  border-color: var(--mwi-warn-line);\n  color: var(--mwi-warn);\n}\n.mwi-overview-cloud-btn.mwi-cloud-warning:hover {\n  background: rgba(242, 196, 109, 0.18);\n  color: var(--mwi-warn);\n}\n\n.mwi-overview-cloud-tally {\n  display: inline-flex;\n  align-items: center;\n  gap: .3rem;\n  padding: .22rem .58rem;\n  min-height: 1.85rem;\n  border-radius: 999px;\n  border: 1px solid var(--mwi-warn-line);\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-cloud-tally:hover { background: rgba(242, 196, 109, 0.18); }\n.mwi-overview-cloud.mwi-cloud-warning { color: var(--mwi-warn); }\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-subscribe {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .4rem;\n  margin-bottom: .7rem;\n  padding: .5rem .6rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-subscribe input { flex: 1 1 16rem; }\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-cloud-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-link { color: #9ecfff; text-decoration: none; }\n.mwi-virtual-link:hover { text-decoration: underline; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-cloud-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-overview-cloud-btn,\n  .mwi-overview-cloud-tally,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
+  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-subscribe {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .4rem;\n  margin-bottom: .7rem;\n  padding: .5rem .6rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-subscribe input { flex: 1 1 16rem; }\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-link { color: #9ecfff; text-decoration: none; }\n.mwi-virtual-link:hover { text-decoration: underline; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
   const marker = "data-mwi-loadout-overview";
   const collapseKey = owner => `mwi-layu:loadout-overview:collapsed:v1:${owner}`;
   const installed = new WeakMap();
@@ -3904,22 +3410,12 @@
   ];
   let runtime, showGrid = true, activeScene = null;
 
-  function shortCloudWarning(info) {
-    if (info.nativeMismatch) return "云端不同";
-    if (info.conflicts) return "版本冲突";
-    if (info.kind === "setup") return "需更新";
-    if (info.kind === "blocked") return "同步暂停";
-    if (info.kind === "error") return "同步重试";
-    if (info.offline && info.warning) return "待联网";
-    return info.label;
-  }
-
   // One scene workspace at a time, scoped to the card rather than the game's
   // selected loadout. Read fresh props on every operation and never select a
   // native detail page just to access saved scenes.
   function currentScene() {
     if (!activeScene) return null;
-    const { controller, owner: characterId, id, element, tab } = activeScene;
+    const { controller, owner: characterId, id, element } = activeScene;
     const props = controller.props, panel = app.Adapter.visibleLoadoutPanel();
     if (!showGrid || controller.state.selectedCharacterLoadoutId !== null ||
         props.characterInfo?.characterID !== characterId || !props.characterLoadoutDict?.[id] ||
@@ -3936,15 +3432,6 @@
     return {
       raw, owner, scope: `${owner}|${id}`, panel, details, setup, props, sceneMount,
       overview: true,
-      overviewTab: tab || "scenes",
-      setOverviewTab: nextTab => {
-        if (!activeScene || activeScene.controller !== controller || activeScene.owner !== characterId || activeScene.id !== id) return;
-        const normalized = nextTab === "cloud" ? "cloud" : "scenes";
-        if (activeScene.tab !== normalized) {
-          activeScene = { ...activeScene, tab: normalized };
-          controller.forceUpdate();
-        }
-      },
       closeOverviewScenes: () => {
         if (!activeScene || activeScene.controller !== controller || activeScene.owner !== characterId || activeScene.id !== id) return;
         activeScene = null;
@@ -4069,97 +3556,6 @@
     return React.cloneElement(setup, null, sections);
   }
 
-  // Only the small status controls subscribe. An update never rerenders native slots.
-  function makeCloudLabel(React) {
-    const h = React.createElement;
-    return class CloudLabel extends React.Component {
-      componentDidMount() { this.listen(); }
-      componentDidUpdate(prev) {
-        if (prev.owner !== this.props.owner || prev.ids !== this.props.ids) this.listen();
-        else this.repaint();
-      }
-      componentWillUnmount() { this.unsubscribe?.(); }
-      repaint() {
-        if (this.props.tally) this.paintTally(this.warningCount || 0);
-        else if (this.lastInfo) this.paintCard(this.lastInfo);
-      }
-      listen() {
-        this.unsubscribe?.();
-        const { owner, ids } = this.props;
-        const warnings = new Set();
-        const idList = ids ? ids.split(",").filter(Boolean).map(Number) : [];
-        const refresh = id => {
-          const info = app.Cloud.info(owner, id);
-          if (!this.props.tally) {
-            this.lastInfo = info;
-            this.paintCard(info);
-            return;
-          }
-          if (info.warning) warnings.add(id);
-          else warnings.delete(id);
-          this.firstWarning = idList.find(entry => warnings.has(entry)) || null;
-          this.warningCount = warnings.size;
-          this.paintTally(warnings.size);
-        };
-        const stops = idList.map(id => {
-          refresh(id);
-          return app.Cloud.subscribe(owner, id, () => refresh(id));
-        });
-        if (!idList.length && this.props.tally) { this.warningCount = 0; this.paintTally(0); }
-        this.unsubscribe = () => stops.forEach(stop => stop());
-      }
-      paintCard(info) {
-        if (!this.label) return;
-        const state = info.warning ? "warn" :
-          info.kind === "busy" || info.kind === "pending" ? "busy" :
-          info.kind === "ok" && !info.offline ? "ok" : "idle";
-        const fullLabel = "云同步 · " + info.label;
-        if (this.label.dataset) this.label.dataset.state = state;
-        this.label.title = fullLabel;
-        if (typeof this.label.setAttribute === "function") this.label.setAttribute("aria-label", fullLabel);
-        this.label.classList.toggle("mwi-cloud-warning", info.warning);
-        this.label.hidden = !info.warning;
-        if (this.text) {
-          const shortText = info.warning ? shortCloudWarning(info) : "";
-          if (this.text.textContent !== shortText) this.text.textContent = shortText;
-          this.text.hidden = !shortText;
-        }
-      }
-      paintTally(count) {
-        if (!this.label) return;
-        const text = count ? count + " 套配装待处理" : "";
-        if (this.label.textContent !== text) this.label.textContent = text;
-        this.label.hidden = !text;
-        this.label.classList.toggle("mwi-cloud-warning", count > 0);
-      }
-      render() {
-        if (this.props.tally) {
-          return h("button", {
-            type: "button",
-            className: "mwi-overview-cloud mwi-overview-cloud-tally",
-            ref: node => { this.label = node; },
-            onClick: () => { if (this.firstWarning != null) this.props.onJumpWarning?.(this.firstWarning); }
-          });
-        }
-        return h("button", {
-          type: "button",
-          className: "mwi-overview-cloud-btn" + (this.props.active ? " mwi-overview-cloud-active" : ""),
-          "aria-expanded": Boolean(this.props.active),
-          onClick: this.props.onOpenCloud,
-          ref: node => { this.label = node; }
-        },
-          h("svg", {
-            className: "mwi-overview-cloud-icon", width: 15, height: 15, viewBox: "0 0 16 16",
-            fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round",
-            "aria-hidden": true
-          },
-            h("path", { d: "M4.5 12.25h7.25a2.75 2.75 0 0 0 .42-5.47A4 4 0 0 0 4.55 5.6 2.5 2.5 0 0 0 4.5 12.25Z" }),
-            h("circle", { className: "mwi-overview-cloud-pip", cx: "13", cy: "3.5", r: "2.1", stroke: "none" })),
-          h("span", { className: "mwi-overview-cloud-text", ref: node => { this.text = node; } }));
-      }
-    };
-  }
-
   // Lightweight scene count badge: reads once per owner and updates via DOM ref without rerendering native slots.
   function makeSceneCount(React) {
     const h = React.createElement;
@@ -4244,7 +3640,7 @@
     };
   }
 
-  function makeCard(React, NativePanel, CloudLabel, SceneCount) {
+  function makeCard(React, NativePanel, SceneCount) {
     const h = React.createElement;
     class NativeSlots extends NativePanel {
       constructor(props) {
@@ -4285,12 +3681,11 @@
       updateOptions = change => this.update(this.props.sendOptions, change);
       render() {
         const { id, name, icon, toggleScenes, toggleCard, nativeProps, overviewCollapsed, countTracker } = this.props;
-        const { overviewContentId, overviewScenesOpen, overviewTab } = nativeProps;
+        const { overviewContentId, overviewScenesOpen } = nativeProps;
         const toggleLabel = overviewCollapsed ? "展开" : "收起";
         const ownerId = nativeProps.characterInfo.characterID;
         const ownerKey = `${root.location?.origin || ""}|${ownerId}`;
-        const scenesOpen = Boolean(overviewScenesOpen && overviewTab !== "cloud");
-        const cloudOpen = Boolean(overviewScenesOpen && overviewTab === "cloud");
+        const scenesOpen = Boolean(overviewScenesOpen);
         const content = overviewCollapsed ? h("div", { id: overviewContentId, hidden: true })
           : this.state.failed ? h("p", { id: overviewContentId, className: "mwi-overview-notice", role: "status" }, "这套配装暂时无法展开，请刷新游戏后重试。")
             : h(NativeSlots, { ...nativeProps, updateLoadoutSlotHandler: this.updateSlot, updateLoadoutHandler: this.updateOptions });
@@ -4319,19 +3714,13 @@
                 icon,
                 h("span", { className: "mwi-overview-name" }, name))),
             h("div", { className: "mwi-overview-card-actions" },
-              app.Cloud && h(CloudLabel, {
-                owner: ownerId,
-                ids: String(id),
-                active: cloudOpen,
-                onOpenCloud: () => toggleScenes(this.element, "cloud")
-              }),
               h("button", {
                 type: "button",
                 className: "mwi-overview-button mwi-overview-scenes-btn" + (scenesOpen ? " mwi-overview-scenes-active" : ""),
                 "aria-label": `${name}的子方案`,
                 "aria-expanded": scenesOpen,
                 "aria-controls": `${overviewContentId}-scenes`,
-                onClick: () => toggleScenes(this.element, "scenes")
+                onClick: () => toggleScenes(this.element)
               }, "子方案", countTracker && h(SceneCount, { tracker: countTracker, ownerKey, id })))),
           content,
           !overviewCollapsed && this.state.notice && h("p", { className: "mwi-overview-notice", role: "status" }, this.state.notice));
@@ -4344,11 +3733,10 @@
         typeof controller.renderMainView !== "function" || typeof controller.forceUpdate !== "function")
       throw Error("配装总览暂不兼容当前游戏组件，请更新脚本后刷新游戏。");
     const render = controller.render;
-    const CloudLabel = makeCloudLabel(React);
     const SceneCount = makeSceneCount(React);
     const countTracker = createCountTracker();
     const VirtualPanel = app.makeVirtualPanel?.(React, app.makeVirtualPreview?.(React, controller.constructor));
-    const Card = makeCard(React, controller.constructor, CloudLabel, SceneCount);
+    const Card = makeCard(React, controller.constructor, SceneCount);
     const mounted = { panel, requirements: readRequirements(codec) };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
     let virtualCountNode = null, virtualCount = 0;
@@ -4400,27 +3788,12 @@
       return true;
     }
 
-    function openCardPanel(owner, id, element, tab = "scenes") {
+    function openCardPanel(owner, id, element) {
       if (!element || !currentCard(owner, id, element, { id })) return;
-      const targetTab = tab === "cloud" ? "cloud" : "scenes";
-      const sameCard = activeScene?.controller === controller && activeScene.owner === owner && activeScene.id === id;
-      const closing = sameCard && activeScene.tab === targetTab;
-      activeScene = closing ? null : { controller, owner, id, element, tab: targetTab };
+      const closing = activeScene?.controller === controller && activeScene.owner === owner && activeScene.id === id;
+      activeScene = closing ? null : { controller, owner, id, element };
       if (closing) controller.forceUpdate();
       else changeCollapsed(owner, ids => ids.delete(id));
-    }
-
-    function jumpToWarning(owner, id) {
-      if (filterQuery || filterType !== "all") {
-        filterQuery = "";
-        filterType = "all";
-        controller.forceUpdate();
-      }
-      const element = mounted.panel?.querySelector?.(`[data-mwi-overview-id="${id}"]`);
-      if (!element) return;
-      activeScene = { controller, owner, id, element, tab: "cloud" };
-      changeCollapsed(owner, ids => ids.delete(id));
-      element.scrollIntoView?.({ block: "center", behavior: "smooth" });
     }
 
     function renderOverview(native) {
@@ -4442,14 +3815,13 @@
         const id = row.props?.["data-loadout-id"], loadout = props.characterLoadoutDict[id];
         if (!Number.isSafeInteger(id) || loadout?.id !== id || typeof loadout.name !== "string" ||
             typeof row.props.onClick !== "function") throw Error("配装列表结构已变化");
-        app.Cloud?.observeNative?.(owner, id, loadout);
         const overviewCollapsed = collapsed.has(id);
         const isCardActive = activeScene?.controller === controller && activeScene.owner === owner && activeScene.id === id;
         return h(Card, {
           key: `${owner}:${id}`, id, name: loadout.name, actionType: loadout.actionTypeHrid || "", overviewCollapsed,
           icon: children(React, row)[1],
           countTracker,
-          toggleScenes: (element, tab = "scenes") => openCardPanel(owner, id, element, tab),
+          toggleScenes: element => openCardPanel(owner, id, element),
           toggleCard: () => changeCollapsed(owner, ids => {
             if (overviewCollapsed) ids.delete(id);
             else ids.add(id);
@@ -4460,7 +3832,6 @@
             overviewRequirements: mounted.requirements,
             overviewContentId: `mwi-loadout-content-${owner}-${id}`,
             overviewScenesOpen: isCardActive,
-            overviewTab: isCardActive ? activeScene.tab : "scenes",
             overviewCanUpdateOptions: typeof props.updateLoadoutHandler === "function"
           },
           sendSlot: (element, change) => sendSlot(owner, id, element, change),
@@ -4559,10 +3930,6 @@
         segmented,
         filterControls,
         h("div", { className: "mwi-overview-toolbar-right" },
-          showGrid && app.Cloud && h(CloudLabel, {
-            key: "sync", owner, ids: cards.map(card => card.props.id).join(","), tally: true,
-            onJumpWarning: id => jumpToWarning(owner, id)
-          }),
           jumpVirtual,
           toggleAll),
         showGrid && collapseSaveFailed && h("span", { className: "mwi-overview-toolbar-note", role: "status" }, "折叠状态未能保存，刷新后可能恢复之前的状态。"));
@@ -4754,12 +4121,12 @@
   if (app.started) return;
   app.started = true;
   const { Core, Adapter, Store } = app;
-  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\n.sr-only {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  margin: -1px;\n  overflow: hidden;\n  clip: rect(0, 0, 0, 0);\n  white-space: nowrap;\n  border: 0;\n}\n\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Minimal Underline Tabs Header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n.tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n}\n.tab {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  min-height: 30px;\n  padding: 4px 10px 6px;\n  margin-bottom: -1px;\n  border: 0;\n  border-bottom: 2px solid transparent;\n  border-radius: 4px 4px 0 0;\n  background: transparent;\n  color: var(--scene-muted);\n  font-weight: 500;\n  white-space: nowrap;\n  transition: color .14s ease, border-color .14s var(--scene-ease), background-color .14s ease;\n}\n.tab:hover { color: #eef0f8; background: rgba(255, 255, 255, 0.04); border-bottom-color: transparent; }\n.tab[aria-selected=\"true\"] {\n  color: #ffffff;\n  background: transparent;\n  border-bottom-color: #7d95f5;\n}\n.tab.has-warning { color: var(--scene-warn); }\n.tab-dot, .cloud-dot, .active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n.tab-dot[data-state=\"warn\"], .cloud-dot[data-state=\"warn\"] { background: var(--scene-warn); }\n.tab-dot[data-state=\"busy\"], .cloud-dot[data-state=\"busy\"] { background: #70b7ff; }\n.cloud-dot[data-state=\"ok\"] { background: var(--scene-ok); }\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice,\n.cloud-feedback {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error,\n.cloud-feedback.is-error { color: var(--scene-warn); }\n\n/* Cloud Sync Pane */\n.cloud-panel { display: grid; gap: 7px; }\n.cloud-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.cloud-status {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-weight: 500;\n  min-width: 0;\n}\n.cloud-status.cloud-warning, .cloud-note, .cloud-compare-title { color: var(--scene-warn); }\n.cloud-note { font-size: 0.9em; }\n.cloud-feedback { color: var(--scene-ok); }\n.cloud-actions { display: flex; flex-wrap: wrap; gap: 4px; }\n.cloud-stats {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 10px;\n  padding: 4px 0;\n  font-size: 0.86em;\n  color: var(--scene-muted);\n}\n.cloud-stat-time {\n  margin-inline-start: auto;\n  color: var(--scene-faint);\n  font-variant-numeric: tabular-nums;\n}\n.cloud-compare {\n  display: grid;\n  gap: 6px;\n  padding: 8px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n}\n.cloud-compare-alert { border-inline-start: 2px solid var(--scene-warn); }\n.cloud-compare > summary { font-weight: 500; color: var(--scene-warn); padding: 0; }\n.cloud-facts {\n  display: grid;\n  grid-template-columns: max-content minmax(0, 1fr);\n  gap: 4px 10px;\n  margin: 0;\n  font-size: 0.88em;\n}\n.cloud-facts dt { color: var(--scene-faint); }\n.cloud-facts dd { margin: 0; }\n.cloud-diff { list-style: none; margin: 4px 0 0; padding: 0; font-size: 0.9em; }\n.cloud-diff li { padding: 5px 0; }\n.cloud-diff li div { color: var(--scene-muted); }\n.cloud-confirm {\n  display: grid;\n  gap: 6px;\n  border-inline-start: 2px solid var(--scene-warn);\n  padding-inline-start: 8px;\n  font-size: 0.9em;\n}\n.cloud-tech { border-top: 1px solid var(--scene-line-soft); padding-top: 6px; }\n.cloud-tech-body { display: grid; gap: 3px; font-size: 0.86em; }\n.cloud-link-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; }\n.cloud-panel a { color: #9ecfff; overflow-wrap: anywhere; text-decoration: none; }\n.cloud-panel a:hover { text-decoration: underline; }\n.cloud-privacy { color: var(--scene-faint); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .tab, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
+  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Workspace header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n#scene-title {\n  display: flex;\n  align-items: center;\n  min-height: 30px;\n  margin: 0;\n  padding: 4px 10px 6px;\n  font: inherit;\n  font-weight: 500;\n  color: #ffffff;\n}\n.active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error { color: var(--scene-warn); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
   let mounted = null, context = null, rows = [], selectedId = null, busy = false, undo = null, confirmation = null;
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
   const markers = new Map(), pickerGuides = new Map();
   let filteredLists = new Map();
-  let menuId = null, pickerHighlights = [], prefilledHighlights = [], activeTab = "scenes", diffOpen = false;
+  let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
   let cachedDiffKey = "", cachedDiff = null, pickerFrame = 0;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-loadout-scenes") : null;
@@ -4830,7 +4197,6 @@
     markers.clear();
   }
   function detach() {
-    app.Cloud.setActive(null);
     loading++;
     clearTimeout(messageTimer);
     clearHighlights();
@@ -4843,7 +4209,6 @@
     undo = null;
     confirmation = null;
     diffOpen = false;
-    activeTab = "scenes";
     cachedDiffKey = "";
     cachedDiff = null;
     if (pickerFrame) { cancelAnimationFrame(pickerFrame); pickerFrame = 0; }
@@ -4857,7 +4222,6 @@
   }
   function notify(ctx) {
     channel?.postMessage({ scope: ctx.scope });
-    app.Cloud.changed(ctx.props.characterInfo.characterID, ctx.raw.id);
   }
   async function reload() {
     const token = ++loading, scope = context?.scope;
@@ -4866,7 +4230,6 @@
       const result = await Store.list(scope);
       if (token !== loading || context?.scope !== scope) return;
       rows = result;
-      mounted.cloud.update(rows, context);
       if (!selected()) selectedId = null;
       render();
       message(failure, Boolean(failure));
@@ -4890,16 +4253,6 @@
       if (mounted) render();
     }
     return success;
-  }
-  function setTab(tab, syncOverview = true) {
-    if (!mounted) return;
-    activeTab = tab === "cloud" ? "cloud" : "scenes";
-    mounted.tabScenes.setAttribute("aria-selected", String(activeTab === "scenes"));
-    mounted.tabCloud.setAttribute("aria-selected", String(activeTab === "cloud"));
-    mounted.paneScenes.hidden = activeTab !== "scenes";
-    mounted.paneCloud.hidden = activeTab !== "cloud";
-    setMenu(false);
-    if (syncOverview) context?.setOverviewTab?.(activeTab);
   }
   function setDiffOpen(open) {
     if (!mounted) return;
@@ -4942,7 +4295,6 @@
     const row = targetRow || (action === "snapshot" ? selected() : activeRows().find(entry => entry.id === menuId) || selected());
     if (!row) return;
     const mode = action === "remove" ? (source || (!mounted.menu.hidden && menuId === row.id ? "menu" : "direct")) : null;
-    if (activeTab !== "scenes") setTab("scenes");
     confirmation = { action, row, source: mode };
     mounted.form.hidden = true;
     closeImportForm();
@@ -5010,7 +4362,7 @@
     if (!open) mounted.resetBackupOverwrite?.();
     let clearedRemove = false;
     if (open) {
-      const inline = menuId !== null && activeTab === "scenes";
+      const inline = menuId !== null;
       mounted.menu.classList.toggle("menu-inline", inline);
       if (inline) mounted.choices.after(mounted.menu);
       else mounted.header.after(mounted.menu);
@@ -5150,7 +4502,6 @@
     mounted.overwrite = null;
     mounted.overwriteNote.hidden = true;
     mounted.simulatorExportForm.hidden = true;
-    setTab("scenes");
     confirmation = null;
     setMenu(false);
     closeImportForm();
@@ -5163,7 +4514,6 @@
     if (busy || failure) return;
     const wasHidden = mounted.importForm.hidden;
     mounted.simulatorExportForm.hidden = true;
-    setTab("scenes");
     confirmation = null;
     setMenu(false);
     mounted.form.hidden = true;
@@ -5203,18 +4553,7 @@
 
     const section = el("section", null, { "aria-labelledby": "scene-title" });
     const header = el("div", null, { class: "header" });
-    const heading = el("h2", "子方案", { id: "scene-title", class: "sr-only" });
-
-    const tabs = el("div", null, { class: "tabs", role: "tablist", "aria-label": "工作区视图" });
-    const tabScenes = button("子方案", () => setTab("scenes"), {
-      class: "tab", role: "tab", "aria-selected": "true", "data-tab": "scenes"
-    });
-    const tabCloud = button(null, () => setTab("cloud"), {
-      class: "tab", role: "tab", "aria-selected": "false", "data-tab": "cloud"
-    });
-    const tabCloudDot = el("span", null, { class: "tab-dot", hidden: "", "aria-hidden": "true" });
-    tabCloud.append("云同步", tabCloudDot);
-    tabs.append(tabScenes, tabCloud);
+    const heading = el("h2", "子方案", { id: "scene-title" });
 
     const headerActions = el("div", null, { class: "header-actions" });
     const manage = button(null, () => {
@@ -5238,7 +4577,7 @@
       closeTray.append(svgIcon("close"));
       headerActions.append(closeTray);
     }
-    header.append(heading, tabs, headerActions);
+    header.append(heading, headerActions);
 
     const menu = el("div", null, { id: "scene-menu", class: "menu", hidden: "", "aria-label": "方案与备份操作" });
     const menuContextGroup = el("div", null, { class: "menu-group", hidden: "" });
@@ -5267,7 +4606,7 @@
       if (busy || failure) return;
       const fresh = currentContext();
       if (fresh.raw.actionTypeHrid !== "/action_types/combat") return;
-      setTab("scenes"); setMenu(false); confirmation = null;
+      setMenu(false); confirmation = null;
       form.hidden = true;
       closeImportForm();
       if (usageBox) usageBox.hidden = true;
@@ -5342,7 +4681,6 @@
     if (root.__layuUsage_mwi_loadout) {
       usageToggle = button("统计设置", () => {
         setMenu(false);
-        setTab("scenes");
         usageBox.hidden = !usageBox.hidden;
       });
       menuLoadoutRow.append(usageToggle);
@@ -5359,8 +4697,7 @@
     }
     menu.append(menuContextGroup, menuLoadoutRow, backupNote, file);
 
-    // Tab 1: Scenes workspace
-    const paneScenes = el("div", null, { class: "pane", role: "tabpanel" });
+    const paneScenes = el("div", null, { class: "pane" });
     const choices = el("div", null, { class: "choices", "aria-label": "已保存的子方案" });
     const add = button(null, showNew, { class: "add-btn", "aria-label": "新建子方案", title: "保存当前原生配装为新子方案" });
     add.append(svgIcon("add"), el("span", "新建", { class: "add-label" }));
@@ -5771,25 +5108,7 @@
     paneScenes.append(choices, form, importForm, simulatorExportForm, confirm, activeScene);
     if (usageBox) paneScenes.append(usageBox);
 
-    // Tab 2: Cloud Sync workspace
-    const paneCloud = el("div", null, { class: "pane", role: "tabpanel", hidden: "" });
-    const cloud = app.CloudUI.mount(ctx, el, button, (main, copy, choice) => run(async () => {
-      const fresh = currentContext(), ui = mounted;
-      if (fresh.scope !== ctx.scope) throw Error("请在原配装下比较版本。");
-      await Store.resolveConflict(fresh, main, copy, choice);
-      notify(fresh);
-      if (mounted !== ui) return;
-      await reload();
-      if (mounted === ui) message("版本选择已存本机。");
-    }), info => {
-      tabCloudDot.hidden = !info.warning;
-      tabCloudDot.dataset.state = info.warning ? "warn" : "";
-      tabCloud.classList.toggle("has-warning", info.warning);
-    });
-    paneCloud.append(cloud.node);
-
-    app.Cloud.setActive(ctx.props.characterInfo.characterID, ctx.raw.id);
-    section.append(header, menu, paneScenes, paneCloud, notice);
+    section.append(header, menu, paneScenes, notice);
     shadow.append(section);
     if (ctx.sceneMount) ctx.sceneMount.append(host);
     else ctx.details.insertBefore(host, ctx.setup);
@@ -5823,7 +5142,7 @@
     });
 
     mounted = {
-      cloud, host, shadow, header, tabScenes, tabCloud, tabCloudDot, paneScenes, paneCloud,
+      host, shadow, header,
       choices, add, menu, menuContextGroup, menuTargetLabel, menuImportSolo,
       form, name, save, cancelNew, overwriteNote, resetBackupOverwrite,
       activeScene, diffToggle, activeDot, activeName, activeSep, summary, diffCaret, stopDirect,
@@ -5841,8 +5160,6 @@
     undo = null;
     confirmation = null;
     diffOpen = false;
-    setTab(ctx.overviewTab === "cloud" ? "cloud" : "scenes", false);
-    cloud.update(rows);
     render();
     const emptyEl = choices.querySelector(".empty");
     if (emptyEl) emptyEl.textContent = "读取中…";
@@ -6113,12 +5430,9 @@
       }
       const fingerprint = Core.stable(ctx.raw);
       context = ctx;
-      if (ctx.overviewTab && ctx.overviewTab !== activeTab) setTab(ctx.overviewTab, false);
       if (last !== fingerprint || recovered || highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
           [...markers.values()].some(marker => !marker.host.isConnected) || unresolved.some(change => Adapter.target(ctx, change))) {
-        if (last !== fingerprint) app.Cloud?.observeNative?.(ctx.props.characterInfo.characterID, ctx.raw.id, ctx.raw);
-        mounted.cloud.update(rows, ctx);
         last = fingerprint;
         cachedDiffKey = "";
         render();
@@ -6142,14 +5456,6 @@
   }
 
   function start() {
-    app.Cloud.start(scope => {
-      channel?.postMessage({ scope });
-      if (context?.scope === scope) reload();
-    }, (character, id) => {
-      if (mounted && context?.props.characterInfo.characterID === character && context.raw.id === id) {
-        mounted.cloud.update(rows, context);
-      }
-    });
     app.ActionMemory.start();
     app.Overview.start();
     const style = el("style", [
@@ -6186,7 +5492,7 @@
     style.id = "mwi-loadout-scenes-highlight-style";
     document.head.append(style);
     const panelSelector = '[class*="LoadoutsPanel_loadoutsPanel__"]';
-    const ownedSelector = '.mwi-overview-cloud, .mwi-overview-cloud-btn, .mwi-overview-scene-count, [data-mwi-overview-status], #mwi-loadout-scenes-host, #mwi-loadout-scenes-unavailable, [data-mwi-scene-marker], [data-mwi-picker-guide], [data-mwi-trigger-guide]';
+    const ownedSelector = '.mwi-overview-scene-count, [data-mwi-overview-status], #mwi-loadout-scenes-host, #mwi-loadout-scenes-unavailable, [data-mwi-scene-marker], [data-mwi-picker-guide], [data-mwi-trigger-guide]';
     const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "style", "class"] };
     const observer = new MutationObserver(records => {
       const relevant = records.some(record => {

@@ -78,7 +78,7 @@
 
         const adoptDrawer = this.state.adoptOpen && scene && h("div", { className: "mwi-virtual-drawer" },
           !choices.length
-            ? h("p", { className: "mwi-cloud-warning mwi-virtual-hint" }, "当前角色没有同类型的原生配装。")
+            ? h("p", { className: "mwi-virtual-warning mwi-virtual-hint" }, "当前角色没有同类型的原生配装。")
             : h("form", { className: "mwi-virtual-adopt-form", onSubmit: adoptSubmit },
                 h("div", { className: "mwi-virtual-adopt-fields" },
                   h("select", {
@@ -210,7 +210,7 @@
                 nativeIcons?.[scene?.snapshot.raw.actionTypeHrid || ""],
                 h("span", { className: "mwi-overview-name" }, title),
                 (entry.error || board) && h("span", {
-                  className: "mwi-virtual-tag" + (entry.error ? " mwi-cloud-warning" : "")
+                  className: "mwi-virtual-tag" + (entry.error ? " mwi-virtual-warning" : "")
                 }, entry.error ? "缓存" : "订阅"))),
             h("div", { className: "mwi-overview-card-actions" },
               scene && !board && btn("编辑", () => this.props.onEdit(entry, scene), "mwi-overview-scenes-btn"),
@@ -242,7 +242,7 @@
             shareDrawer,
             this.state.notice && h("p", {
               role: "status",
-              className: "mwi-virtual-notice" + (this.state.noticeError ? " mwi-cloud-warning" : "")
+              className: "mwi-virtual-notice" + (this.state.noticeError ? " mwi-virtual-warning" : "")
             }, this.state.notice),
             scene
               ? h(Snapshot, { snapshot: scene.snapshot, nativeProps, getCatalog: this.props.getCatalog })
@@ -378,7 +378,7 @@
       };
       saveDraft = async (title, snapshot, asNew = false, expected = null) => {
         const { owner } = this.props, editor = this.state.editor;
-        if (app.Adapter.cloudContext(false)?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
+        if (app.Adapter.characterContext(false)?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
         if (editor.entry && !asNew) await app.Virtual.update(owner, editor.entry, title, snapshot);
         else await app.Virtual.save(owner, title, snapshot, expected);
         app.VirtualDraft?.clearDraft?.(owner);
@@ -420,7 +420,7 @@
         const key = this.props.owner + "|" + this.state.importText;
         const expected = this.state.importOverwrite?.key === key ? this.state.importOverwrite.existing : null;
         try {
-          if (app.Adapter.cloudContext(false)?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
+          if (app.Adapter.characterContext(false)?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
           const text = this.state.importText;
           let parsedJson = null;
           try { parsedJson = JSON.parse(text); } catch (_) { /* Validated below. */ }
@@ -574,7 +574,7 @@
 
           notice && h("p", {
             role: "status",
-            className: "mwi-virtual-notice mwi-virtual-panel-notice" + (noticeError ? " mwi-cloud-warning" : "")
+            className: "mwi-virtual-notice mwi-virtual-panel-notice" + (noticeError ? " mwi-virtual-warning" : "")
           }, notice),
           loading && h("p", { className: "mwi-virtual-empty" }, "读取中…"),
           entries.length > 0 && h("div", { className: "mwi-virtual-grid" }, entries.map(entry =>

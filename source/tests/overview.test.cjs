@@ -122,12 +122,7 @@ test("the overview reuses one native editor per loadout and renders its cache ba
   const switched = h.grid().props.children.flat();
   assert.equal(switched[0].props.nativeProps.overviewScenesOpen, false);
   assert.equal(switched[1].props.nativeProps.overviewScenesOpen, true);
-  assert.equal(switched[1].props.nativeProps.overviewTab, "scenes");
-  cards[1].props.toggleScenes(second.element, "cloud");
-  const cloudSwitched = h.grid().props.children.flat();
-  assert.equal(cloudSwitched[1].props.nativeProps.overviewScenesOpen, true);
-  assert.equal(cloudSwitched[1].props.nativeProps.overviewTab, "cloud");
-  cards[1].props.toggleScenes(second.element, "cloud");
+  cards[1].props.toggleScenes(second.element);
   assert.equal(h.grid().props.children.flat()[1].props.nativeProps.overviewScenesOpen, false);
   assert.deepEqual(h.requests, []);
 });
@@ -244,53 +239,6 @@ test("the native list can be restored and a changed game tree falls back to the 
   h.controller.forceUpdate();
   assert.equal(h.grid(), undefined);
   assert.deepEqual(h.requests, []);
-});
-
-test("loadout sync labels and warning tally update without rerendering the native overview", () => {
-  const h = harness(), states = new Map(), listeners = new Map();
-  h.app.Cloud = {
-    info: (_owner, id) => states.get(id) || { label: "等待同步", kind: "waiting", warning: false },
-    subscribe(owner, id, fn) {
-      assert.equal(owner, 71);
-      if (!listeners.has(id)) listeners.set(id, new Set());
-      listeners.get(id).add(fn);
-      return () => listeners.get(id).delete(fn);
-    }
-  };
-  h.controller.forceUpdate();
-  const grid = h.grid();
-  function mount(node) {
-    const cmp = new node.type(node.props);
-    const label = { textContent: "", title: "", dataset: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, classList: { toggle() {} } };
-    const text = { textContent: "", hidden: true };
-    const rendered = cmp.render();
-    rendered.props.ref(label);
-    const textNode = h.find(rendered, entry => entry?.props?.className === "mwi-overview-cloud-text");
-    textNode?.props?.ref?.(text);
-    cmp.componentDidMount();
-    return { cmp, label, text };
-  }
-  const labels = grid.props.children.flat().map(node => {
-    const { card } = h.mountCard(node);
-    return mount(h.find(card.render(), entry => entry?.props?.ids === String(node.props.id)));
-  });
-  const tally = mount(h.find(h.controller.output, entry => entry?.props?.tally));
-  assert.ok(tally.label.hidden);
-  assert.equal(labels[0].text.hidden, true);
-  assert.equal(labels[0].label.title, "云同步 · 等待同步");
-  states.set(12, { label: "同步已暂停", kind: "blocked", warning: true });
-  listeners.get(12).forEach(fn => fn());
-  assert.equal(tally.label.hidden, false);
-  assert.equal(tally.label.textContent, "1 套配装待处理");
-  assert.equal(labels[0].label.title, "云同步 · 同步已暂停");
-  assert.equal(labels[0].label.dataset.state, "warn");
-  assert.equal(labels[0].text.hidden, false);
-  assert.equal(labels[0].text.textContent, "同步暂停");
-  assert.equal(labels[1].text.hidden, true);
-  assert.equal(labels[1].label.title, "云同步 · 等待同步");
-  assert.equal(h.grid(), grid);
-  for (const { cmp } of [...labels, tally]) cmp.componentWillUnmount();
-  assert.equal(listeners.get(12).size, 0);
 });
 
 test("overview search and type filters narrow visible cards without mutating game loadouts", () => {

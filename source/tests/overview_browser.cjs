@@ -548,13 +548,11 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     }],
     memories: []
   }));
-  // Give loadout 14 an occupied board so we verify cloud warning badge & toolbar tally.
-  remoteBoards.set("71loadout14", "not-loadout-json");
-
   await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: overviewFixture }));
+  const shareRequests = [];
   await context.exposeFunction("mockOverviewClipboard", (method, url, payload) => {
     const name = url.split("/").pop();
-    if (method === "PUT") remoteBoards.set(name, JSON.parse(payload).text_content);
+    shareRequests.push({ method, name, payload });
     return {
       status: 200,
       responseText: JSON.stringify({ clip_name: name, has_password: false, files: [], text_content: remoteBoards.get(name) ?? null })
@@ -578,7 +576,7 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     const card14 = page.locator('[data-mwi-overview-id="14"]');
     const host = page.locator("#mwi-loadout-scenes-host");
 
-    // Create a scene on card 14 so its occupied cloud board surfaces a warning badge and toolbar tally.
+    // Save a local scene on card 14 and verify the sync controls are gone.
     await card14.getByRole("button", { name: "近战组队的子方案" }).click();
     await card14.locator("#mwi-loadout-scenes-host").waitFor();
     await host.getByRole("button", { name: "新建子方案" }).click();
@@ -586,59 +584,14 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     await host.getByRole("button", { name: "保存", exact: true }).click();
     await host.locator('.choices [data-scene-id][aria-pressed="true"]').filter({ hasText: "近战常驻" }).waitFor();
 
-    const tally = page.locator(".mwi-overview-cloud-tally");
-    await tally.filter({ hasText: "1 套配装待处理" }).waitFor();
-
-    // Normal card 12 completely hides the cloud status button; warning card 14 displays compact amber warning badge.
-    await page.waitForFunction(() => document.querySelector('[data-mwi-overview-id="12"] .mwi-overview-cloud-btn')?.dataset.state === "ok");
-    assert.equal(await card12.locator(".mwi-overview-cloud-btn").isVisible(), false);
-    assert.equal(await card12.locator(".mwi-overview-cloud-text").isVisible(), false);
-    assert.equal(await card14.locator(".mwi-overview-cloud-text").isVisible(), true);
-    assert.equal(await card14.locator(".mwi-overview-cloud-text").textContent(), "同步暂停");
-
-    // Clicking toolbar warning tally jumps directly to card 14's Cloud tab.
-    await tally.click();
-    assert.equal(await card14.locator("#mwi-loadout-scenes-host").count(), 1);
-    assert.equal(await host.getByRole("tab", { name: /云同步/ }).getAttribute("aria-selected"), "true");
-    assert.equal(await host.locator(".cloud-panel").isVisible(), true);
-    assert.equal(await host.getByRole("button", { name: "重新检查" }).isVisible(), true);
+    assert.equal(await page.locator(".mwi-overview-cloud-tally, .mwi-overview-cloud-btn").count(), 0);
+    assert.equal(await host.getByRole("tab").count(), 0);
+    assert.deepEqual(shareRequests, []);
 
     // Open card 12's Scenes workspace directly in overview (never enters native detail).
     await card12.getByRole("button", { name: "远程迷宫的子方案" }).click();
     await card12.locator("#mwi-loadout-scenes-host").waitFor();
     assert.equal(await page.evaluate(() => controller.state.selectedCharacterLoadoutId), null);
-
-    // Open card 12's Cloud tab: healthy card header keeps cloud button hidden, and copying share URL causes 0px layout shift.
-    await host.getByRole("tab", { name: /云同步/ }).click();
-    await host.locator(".cloud-panel").waitFor();
-    assert.equal(await card12.locator(".mwi-overview-cloud-btn").isVisible(), false);
-    await page.evaluate(() => {
-      window.__copiedUrl = "";
-      Object.defineProperty(navigator, "clipboard", {
-        configurable: true,
-        value: { writeText: async text => { window.__copiedUrl = text; } }
-      });
-    });
-    const beforeCopy = await page.evaluate(() => {
-      const shadow = document.querySelector("#mwi-loadout-scenes-host").shadowRoot;
-      const stats = shadow.querySelector(".cloud-stats").getBoundingClientRect().top;
-      const setup = document.querySelector('[data-mwi-overview-id="12"] [class*="LoadoutsPanel_setup__"]').getBoundingClientRect().top;
-      return { stats, setup };
-    });
-    await host.getByRole("button", { name: "复制地址" }).click();
-    await host.getByRole("button", { name: "已复制" }).waitFor();
-    const afterCopy = await page.evaluate(() => {
-      const shadow = document.querySelector("#mwi-loadout-scenes-host").shadowRoot;
-      const stats = shadow.querySelector(".cloud-stats").getBoundingClientRect().top;
-      const setup = document.querySelector('[data-mwi-overview-id="12"] [class*="LoadoutsPanel_setup__"]').getBoundingClientRect().top;
-      const feedbackHidden = shadow.querySelector(".cloud-feedback").hidden;
-      return { stats, setup, feedbackHidden, copied: window.__copiedUrl };
-    });
-    assert.equal(afterCopy.copied, "https://clipboard.im/71loadout12");
-    assert.equal(afterCopy.feedbackHidden, true);
-    assert.equal(afterCopy.stats, beforeCopy.stats, "copying share URL must not shift .cloud-stats");
-    assert.equal(afterCopy.setup, beforeCopy.setup, "copying share URL must not shift native equipment grid");
-    await host.getByRole("tab", { name: "子方案" }).click();
 
     // Save a scene, edit card 12 native data, see slot highlights & markers inside card 12.
     await host.getByRole("button", { name: "新建子方案" }).click();
@@ -995,7 +948,9 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     assert.equal(await page.locator('[data-loadout-id="12"]').count(), 1);
 
     assert.deepEqual(errors, []);
-    pass("overview workspace, inline scenes/cloud tabs, solo v2 import, virtual loadouts/subscriptions, life tool highlights, fold cleanup, and 1440px/390px layouts all pass");
+    assert.ok(shareRequests.length > 0, "subscribed links were read");
+    assert.ok(shareRequests.every(({method, name, payload}) => method === "GET" && name === "72loadout12" && payload == null));
+    pass("overview workspace, inline scenes, solo v2 import, virtual loadouts/subscriptions, life tool highlights, fold cleanup, and 1440px/390px layouts all pass");
   } finally {
     await context.close();
   }

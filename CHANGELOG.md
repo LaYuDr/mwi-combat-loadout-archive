@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.20] - 2026-11-30
+
+### Changed
+
+- 暂停跨设备配装云同步，移除相关入口与状态提示。本机子方案、备份和已有配装分享订阅照常可用。
+
 ## [0.2.19] - 2026-11-30
 
 ### Changed

@@ -50,9 +50,6 @@
       const updatedAt = Math.max(Date.now(), (previous?.updatedAt || 0) + 1);
       localStorage.setItem(key, JSON.stringify({ version: 1, loadoutId: value, updatedAt }));
       cloudIndex = null;
-      const character = session.controller.props.characterInfo.characterID;
-      app.Cloud?.changed(character, value);
-      if (previous && previous.loadoutId !== value) app.Cloud?.changed(character, previous.loadoutId);
       clearNotice(session);
     } catch (_) { notice(session, "没能记住这次配装。当前选择仍可使用，请检查浏览器存储权限或空间后重新选择。"); }
   }
