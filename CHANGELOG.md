@@ -1,6 +1,16 @@
 # Changelog
 
+## 0.2.23
+
+- 从游戏粉色入口打开规划助手时带入角色数据，并统计入口到站次数。
+
 All notable changes to this project are documented in this file.
+
+## [0.2.23] - 2026-11-30
+
+### Changed
+
+- Released the current verified source changes and regenerated userscript bundles.
 
 ## [0.2.22] - 2026-11-30
 
