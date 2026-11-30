@@ -23,7 +23,6 @@ const header = `// ==UserScript==
 // @match        https://milkywayidle.com/game*
 // @match        https://www.milkywayidlecn.com/game*
 // @match        https://milkywayidlecn.com/game*
-// @connect      clipboard.im
 // @run-at       document-start
 ${usageBuild.metadata}// @grant        GM_addElement
 // @grant        unsafeWindow
@@ -32,7 +31,7 @@ ${usageBuild.metadata}// @grant        GM_addElement
 // @license      MIT
 // ==/UserScript==
 `;
-const body = ["scene_core.js", "game_adapter.js", "scene_store.js", "action_memory.js", "share_format.js", "virtual_loadouts.js", "virtual_preview.js", "virtual_editor.js", "virtual_ui.js", "overview.js", "planner-sidebar-link.js", "app.js"].map(name => {
+const body = ["scene_core.js", "game_adapter.js", "scene_store.js", "action_memory.js", "virtual_loadouts.js", "virtual_preview.js", "virtual_editor.js", "virtual_ui.js", "overview.js", "planner-sidebar-link.js", "app.js"].map(name => {
   let source = read(name);
   if (name === "overview.js") source = source.replace('"__OVERVIEW_CSS__"', () => JSON.stringify(read("overview.css")));
   if (name === "app.js") source = source.replace('"__SCENE_CSS__"', () => JSON.stringify(read("scene.css")));
@@ -40,11 +39,7 @@ const body = ["scene_core.js", "game_adapter.js", "scene_store.js", "action_memo
 }).join("\n");
 const runtime = "// MWI_COMBAT_LOADOUT_ARCHIVE_RUNTIME\n" + body;
 const usage = usageBuild.buildUsage(project, "source/runtime/usage-client.js", "mwi_loadout", "配装助手", version);
-function clipboardBinding(target) {
-  return "\n(function () {\n" + read("clipboard_read.js") +
-    "\nif (typeof GM_xmlhttpRequest === 'function') " + target + ".__mwiLoadoutReadShare = mwiLoadoutReadShare;\n})();\n";
-}
-const output = header + usage + clipboardBinding("globalThis") + runtime;
+const output = header + usage + runtime;
 new vm.Script(output);
 const loaderHeader = header
   .replace(usageBuild.metadata, "")
@@ -52,7 +47,7 @@ const loaderHeader = header
   .replace("// @name         配装助手", "// @name         A配装助手 开发加载器")
   .replace("/loadout-archive\n", "/loadout-archive/dev\n")
   .replace("// @grant        GM_addElement\n// @grant        unsafeWindow\n// @sandbox      raw", "// @grant        GM_xmlhttpRequest\n// @grant        GM_addElement\n// @connect      127.0.0.1\n// @grant        unsafeWindow");
-const loader = loaderHeader + clipboardBinding("(typeof unsafeWindow === 'undefined' ? globalThis : unsafeWindow)") + read("dev_loader.js");
+const loader = loaderHeader + read("dev_loader.js");
 const outputs = { "mwi_combat_loadout_archive.user.js": output,
   "mwi_combat_loadout_archive.meta.js": header, "runtime.js": runtime, "mwi_combat_loadout_archive.dev.user.js": loader };
 fs.mkdirSync(path.join(project, "deliverables"), { recursive: true });

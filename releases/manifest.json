@@ -146,6 +146,12 @@
       "path": "releases/v0.2/mwi_combat_loadout_archive-v0.2.21.user.js",
       "sizeBytes": 369511,
       "sha256": "db5f9530a35cf2102d6abb486cde6069af8541c054e630ec36daa02bbb32f1fa"
+    },
+    {
+      "version": "0.2.22",
+      "path": "releases/v0.2/mwi_combat_loadout_archive-v0.2.22.user.js",
+      "sizeBytes": 352493,
+      "sha256": "27baafd972d6456da5be72e774ec165b35211329a0231250e861b275bfa4c009"
     }
   ]
 }

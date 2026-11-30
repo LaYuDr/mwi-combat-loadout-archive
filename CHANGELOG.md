@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.22] - 2026-11-30
+
+### Changed
+
+- 彻底移除配装云同步、在线订阅、定时刷新及网络剪贴板权限。旧订阅已下载的配装保留为本地快照，仍可查看、另存和备份。
+
 ## [0.2.21] - 2026-11-30
 
 ### Changed

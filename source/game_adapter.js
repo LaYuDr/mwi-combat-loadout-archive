@@ -544,8 +544,8 @@
     }
     return contexts;
   }
-  function characterContext(listLoadouts = true) {
-    let character, dict;
+  function characterContext() {
+    let character;
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
     for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
@@ -553,22 +553,15 @@
       if (state?.characterItemMap && state.character) {
         if (state.isLoading || state.isFullDisconnected) return null;
         character = state.character.id;
-        dict = state.characterLoadoutDict;
         break;
       }
     }
-    if (!character || listLoadouts && !dict) {
+    if (!character) {
       const panel = visibleLoadoutPanel();
       const props = (panel ? loadoutController(panel) : actionContexts()[0]?.controller)?.props;
-      if (!character || props?.characterInfo?.characterID === character) {
-        character = props?.characterInfo?.characterID;
-        dict = props?.characterLoadoutDict;
-      }
+      character = props?.characterInfo?.characterID;
     }
-    if (!Number.isSafeInteger(character) || character <= 0) return null;
-    if (!listLoadouts) return { character };
-    const loadoutIds = Object.values(dict || {}).map(row => row?.id).filter(id => Number.isSafeInteger(id) && id > 0);
-    return { character, loadoutIds: dict ? loadoutIds : null, loadouts: dict };
+    return Number.isSafeInteger(character) && character > 0 ? { character } : null;
   }
   function currentCharacterName(ctx) {
     const expected = ctx?.props?.characterInfo?.characterID;
@@ -584,11 +577,5 @@
     }
     return "";
   }
-  function nativeSnapshot(character, id) {
-    const ctx = characterContext();
-    if (ctx?.character !== character || ctx.loadouts?.[id]?.id !== id)
-      throw Error("当前原生配装尚未完整加载，请稍后重试。");
-    return app.Core.snapshot(ctx.loadouts[id]);
-  }
-  app.Adapter = Object.freeze({ currentCharacterName, nativeSnapshot, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
+  app.Adapter = Object.freeze({ currentCharacterName, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
 })(globalThis);

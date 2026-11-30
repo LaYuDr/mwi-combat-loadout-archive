@@ -2,8 +2,9 @@
   "use strict";
   const app = root.MWILoadoutScenes;
   let opening;
-  const pending = new Map();
   const listeners = new Set();
+  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-virtual-loadouts") : null;
+  channel?.addEventListener("message", event => emitChange(event.data));
   function watch(fn) {
     listeners.add(fn);
     return () => listeners.delete(fn);
@@ -13,18 +14,12 @@
       try { fn(scope); } catch (_) { /* Listener errors must not affect storage commits. */ }
     }
   }
-  function source(value) {
-    let name = String(value || "").trim();
-    if (name.startsWith("https://")) {
-      const url = new URL(name);
-      if (url.origin !== "https://clipboard.im" || url.search || url.hash || url.username || url.password)
-        throw Error("请使用配装助手复制的 clipboard.im 分享地址。");
-      name = url.pathname.replace(/^\//, "").replace(/\/$/, "");
-    }
-    const match = /^([1-9]\d*)loadout([1-9]\d*)$/.exec(name);
-    if (!match || !match.slice(1).every(v => Number.isSafeInteger(Number(v))))
-      throw Error("请粘贴配装助手的剪贴板地址或 ID，来源需要包含原生配装快照或子方案。");
-    return { board: name, character: Number(match[1]), loadoutId: Number(match[2]) };
+  // Historical backups use this identifier to group cached snapshots.
+  function cachedBoardId(value) {
+    const match = typeof value === "string" && /^([1-9]\d*)loadout([1-9]\d*)$/.exec(value);
+    if (!match || !match.slice(1).every(id => Number.isSafeInteger(Number(id))))
+      throw Error("备份中的快照来源编号无效。");
+    return value;
   }
   function open() {
     if (!opening) opening = new Promise((resolve, reject) => {
@@ -51,7 +46,10 @@
         catch (error) { failure = error; tx.abort(); }
       };
       tx.oncomplete = () => {
-        if (mode === "readwrite") emitChange(owner);
+        if (mode === "readwrite") {
+          emitChange(owner);
+          channel?.postMessage(owner);
+        }
         resolve(result);
       };
       tx.onabort = tx.onerror = () => reject(failure || Error("虚拟配装保存失败，请检查存储空间后重试。"));
@@ -59,44 +57,6 @@
   }
   const owner = character => location.origin + "|" + character;
   const list = character => transaction(owner(character), "readonly", rows => rows);
-  async function read(board) {
-    const parsed = source(board), io = root.__mwiLoadoutReadShare;
-    if (typeof io !== "function") throw Error("请更新开发加载器后刷新游戏页面。");
-    const text = await io(parsed.board); // Subscriptions always read, never write to the author's board.
-    const doc = app.ShareFormat.parse(parsed.character, parsed.loadoutId, text);
-    const scenes = doc.scenes.filter(row => row.removedAt == null);
-    if (doc.native) scenes.unshift({ id: "native:" + parsed.loadoutId, name: "当前配装 · " + doc.native.snapshot.raw.name,
-      snapshot: doc.native.snapshot, updatedAt: doc.native.updatedAt, native: true });
-    return scenes;
-  }
-  async function subscribe(character, input) {
-    const { board } = source(input), scope = owner(character);
-    const scenes = await read(board);
-    if (!scenes.length) throw Error("这个分享地址暂无可订阅的配装。");
-    return transaction(scope, "readwrite", (rows, store) => {
-      const existing = rows.find(row => row.board === board);
-      if (existing) return existing;
-      const row = { key: scope + "|" + board, token: crypto.randomUUID(), owner: scope,
-        board, scenes, checked: Date.now(), error: "", attempted: Date.now() };
-      store.add(row); return row;
-    });
-  }
-  function refresh(character, entry) {
-    if (!entry.board) return Promise.resolve();
-    if (pending.has(entry.key)) return pending.get(entry.key);
-    const task = (async () => {
-      let scenes, error = "";
-      try { scenes = await read(entry.board); }
-      catch (failure) { error = failure.message || "订阅更新失败"; }
-      return transaction(owner(character), "readwrite", (rows, store) => {
-        const current = rows.find(row => row.key === entry.key && row.token === entry.token);
-        if (!current) return;
-        store.put({ ...current, ...(scenes ? { scenes, checked: Date.now() } : {}),
-          attempted: Date.now(), error });
-      });
-    })().finally(() => pending.delete(entry.key));
-    pending.set(entry.key, task); return task;
-  }
   function save(character, title, snapshot, expected) {
     const validated = app.Core.validateSnapshot(snapshot), scope = owner(character);
     const row = { key: scope + "|" + crypto.randomUUID(), token: crypto.randomUUID(), owner: scope,
@@ -128,7 +88,7 @@
     });
   }
   function restore(character, entry) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (!entry || typeof entry.key !== "string" || typeof entry.token !== "string" || !Array.isArray(entry.scenes))
       throw Error("无法恢复这项虚拟配装。");
     const scope = owner(character);
@@ -137,7 +97,7 @@
       name: app.Core.name(row.name),
       snapshot: app.Core.validateSnapshot(row.snapshot)
     }));
-    const board = entry.board ? source(entry.board).board : null;
+    const board = entry.board ? cachedBoardId(entry.board) : null;
     const restored = {
       key: entry.key, token: entry.token, owner: scope, board,
       scenes: validatedScenes,
@@ -161,7 +121,7 @@
       format: "mwi-virtual-loadouts-backup",
       version: 1,
       entries: list.map(entry => entry.board ? {
-        board: source(entry.board).board,
+        board: cachedBoardId(entry.board),
         checked: Number.isSafeInteger(entry.checked) ? entry.checked : Date.now(),
         scenes: (entry.scenes || []).map(row => ({
           id: String(row.id || crypto.randomUUID()),
@@ -177,7 +137,7 @@
     }, null, 2);
   }
   async function importBackup(character, text, expected = []) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (typeof text !== "string" || text.length > 5000000) throw Error("备份超过 5 MB，未导入。");
     let data;
     try { data = JSON.parse(text); } catch (_) { throw Error("备份不是有效 JSON，未导入。"); }
@@ -190,8 +150,8 @@
     const parsed = data.entries.map(item => {
       if (!item || typeof item !== "object") throw Error("备份包含无效条目，未导入。");
       if (item.board) {
-        const board = source(item.board).board;
-        if (!Array.isArray(item.scenes)) throw Error("备份中的订阅条目格式无效，未导入。");
+        const board = cachedBoardId(item.board);
+        if (!Array.isArray(item.scenes)) throw Error("备份中的快照条目格式无效，未导入。");
         return {
           key: scope + "|" + board, token: crypto.randomUUID(), owner: scope, board,
           scenes: item.scenes.map(row => ({
@@ -255,19 +215,19 @@
     });
   }
   function update(character, entry, title, snapshot) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const validated = app.Core.validateSnapshot(snapshot), name = app.Core.name(title);
     return transaction(owner(character), "readwrite", (rows, store) => {
       const current = rows.find(row => row.key === entry.key && row.token === entry.token);
       if (!current) throw Error("这份虚拟配装已被移除，请另存为新配装。");
-      if (current.board) throw Error("订阅内容只读，请先另存为本地副本。");
+      if (current.board) throw Error("快照内容只读，请先另存为本地副本。");
       if (app.Core.stable(current.scenes) !== app.Core.stable(entry.scenes)) throw Error("配装已在其他页面修改，请保留草稿并另存为新配装。");
       const row = { ...current, checked: Date.now(), scenes: [{ ...current.scenes[0], name, snapshot: validated }] };
       store.put(row); return row;
     });
   }
   async function adopt(character, scene, raw, title) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const snapshot = app.Core.validateSnapshot(scene.snapshot);
     if ((snapshot.raw.actionTypeHrid || "") !== (raw.actionTypeHrid || ""))
       throw Error("请选择相同类型的原生配装。");
@@ -285,5 +245,5 @@
     }
     return row;
   }
-  app.Virtual = Object.freeze({ source, list, subscribe, refresh, save, update, remove, restore, exportBackup, importBackup, adopt, watch });
+  app.Virtual = Object.freeze({ list, save, update, remove, restore, exportBackup, importBackup, adopt, watch });
 })(globalThis);

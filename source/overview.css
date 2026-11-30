@@ -496,18 +496,6 @@
 .mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }
 .mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }
 
-.mwi-virtual-subscribe {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .4rem;
-  margin-bottom: .7rem;
-  padding: .5rem .6rem;
-  background: var(--mwi-drawer);
-  border: 1px solid var(--mwi-line);
-  border-radius: 8px;
-}
-.mwi-virtual-subscribe input { flex: 1 1 16rem; }
 .mwi-virtual-panel input, .mwi-virtual-panel select {
   background: var(--mwi-inset);
   color: var(--mwi-text);
@@ -616,8 +604,6 @@
   font-size: .79rem;
 }
 .mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }
-.mwi-virtual-link { color: #9ecfff; text-decoration: none; }
-.mwi-virtual-link:hover { text-decoration: underline; }
 .mwi-virtual-confirm {
   display: flex;
   align-items: center;

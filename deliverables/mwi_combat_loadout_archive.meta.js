@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.21
+// @version      0.2.22
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -12,7 +12,6 @@
 // @match        https://milkywayidle.com/game*
 // @match        https://www.milkywayidlecn.com/game*
 // @match        https://milkywayidlecn.com/game*
-// @connect      clipboard.im
 // @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue

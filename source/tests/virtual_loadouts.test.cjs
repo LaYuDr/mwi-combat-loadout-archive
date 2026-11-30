@@ -3,9 +3,9 @@ const test = require("node:test"), assert = require("node:assert/strict");
 const fs = require("node:fs"), vm = require("node:vm"), { randomUUID } = require("node:crypto");
 const Core = require("../scene_core.js");
 function harness() {
-  const records = new Map(), calls = [], adopted = [];
-  let text = "", current = 71;
-  // Model transaction commit/abort and owner index to exercise persistent subscription races.
+  const records = new Map(), adopted = [];
+  let current = 71;
+  // Model transaction commit/abort and owner index to exercise local cache persistence.
   const indexedDB = { open() {
     const req = { result: { transaction() {
       const staged = new Map(records);
@@ -29,57 +29,13 @@ function harness() {
   const app = { Core, Adapter: { characterContext: () => ({ character: current }) },
     Store: { create: async (ctx, title) => { adopted.push({ ctx, title }); return {}; } } };
   const ctx = { MWILoadoutScenes: app, indexedDB, location: { origin: "https://milkywayidle.com" },
-    crypto: { randomUUID }, URL, __mwiLoadoutReadShare: async (...args) => { calls.push(args); return typeof text === "function" ? text() : text; } };
-  for (const file of ["share_format.js", "virtual_loadouts.js"])
-    vm.runInNewContext(fs.readFileSync(require.resolve("../" + file), "utf8"), ctx);
-  return { app, calls, adopted, set: value => { text = value; }, switch: value => { current = value; } };
+    crypto: { randomUUID } };
+  vm.runInNewContext(fs.readFileSync(require.resolve("../virtual_loadouts.js"), "utf8"), ctx);
+  return { app, adopted, switch: value => { current = value; } };
 }
 const snapshot = Core.snapshot({id:12,name:"分享配装",actionTypeHrid:"",wearableMap:{},useExactEnhancement:true});
 const scene = { id:randomUUID(), revision:randomUUID(), parentId:12, name:"采集",
   createdAt:1, updatedAt:1, removedAt:null, snapshot };
-const doc = scenes => JSON.stringify({format:"mwi-layu-loadouts-cloud",version:2,character:72,loadoutId:12,scenes,memories:[]});
-test("a native-only v3 share can be subscribed and followed without any saved scenes", async () => {
-  const h = harness(), V = h.app.Virtual;
-  const payload = {format:"mwi-layu-loadouts-cloud",version:3,character:72,loadoutId:12,scenes:[],memories:[],
-    native:{snapshot,updatedAt:1}};
-  h.set(JSON.stringify(payload));
-  const entry = await V.subscribe(71,"72loadout12");
-  assert.equal(entry.scenes.length,1); assert.equal(entry.scenes[0].native,true);
-  assert.equal(entry.scenes[0].snapshot.raw.name,"分享配装");
-  payload.native.snapshot = Core.snapshot({...snapshot.raw,name:"新配置"});
-  payload.scenes = [scene]; h.set(JSON.stringify(payload)); await V.refresh(71,entry);
-  const updated = (await V.list(71))[0];
-  assert.equal(updated.scenes.length,2); assert.equal(updated.scenes[0].snapshot.raw.name,"新配置");
-  assert.ok(h.calls.every(args=>args.length===1));
-});
-test("subscriptions validate sources, cache offline, follow removals, isolate characters and only read", async () => {
-  const h = harness(), V = h.app.Virtual;
-  for (const invalid of ["https://evil.test/72loadout12", "https://clipboard.im/s/abc", "72loadout0"])
-    assert.throws(() => V.source(invalid));
-  await assert.rejects(V.subscribe(71,"72loadout12"),/暂无/);
-  h.set(doc([scene]));
-  const entry = await V.subscribe(71,"https://clipboard.im/72loadout12");
-  await V.subscribe(71,"72loadout12");
-  assert.equal((await V.list(71)).length,1);
-  assert.equal((await V.list(72)).length,0);
-  h.set(() => { throw Error("offline"); }); await V.refresh(71,entry);
-  assert.equal((await V.list(71))[0].scenes[0].name,"采集");
-  assert.match((await V.list(71))[0].error,/offline/);
-  h.set(doc([{...scene, name:"新版", revision:randomUUID()}])); await V.refresh(71,entry);
-  assert.equal((await V.list(71))[0].scenes[0].name,"新版");
-  h.set(doc([{...scene,removedAt:2}])); await V.refresh(71,entry);
-  assert.equal((await V.list(71))[0].scenes.length,0);
-  assert.ok(h.calls.every(args => args.length === 1));
-});
-test("unsubscribing during refresh cannot recreate a removed subscription", async () => {
-  const h = harness(), V = h.app.Virtual;
-  h.set(doc([scene])); const entry = await V.subscribe(71,"72loadout12");
-  let finish; h.set(() => new Promise(resolve => {finish=resolve}));
-  const running = V.refresh(71,entry);
-  assert.equal(V.refresh(71,entry),running);
-  await V.remove(71,entry); finish(doc([scene])); await running;
-  assert.equal((await V.list(71)).length,0);
-});
 test("local virtual copies retain data and adoption rebinds parent ID without altering source", async () => {
   const h = harness(), V = h.app.Virtual;
   const row = await V.save(71,"本地方案",snapshot);
@@ -92,8 +48,13 @@ test("local virtual copies retain data and adoption rebinds parent ID without al
 });
 test("virtual removal can be restored and backup export/import deduplicates local copies and subscriptions", async () => {
   const h = harness(), V = h.app.Virtual;
-  h.set(doc([scene]));
-  const sub = await V.subscribe(71, "72loadout12");
+  await V.importBackup(71, JSON.stringify({
+    format: "mwi-virtual-loadouts-backup", version: 1, entries: [{ board: "72loadout12", scenes: [scene] }]
+  }));
+  const [sub] = await V.list(71);
+  assert.equal(sub.scenes[0].name, scene.name);
+  assert.equal(V.subscribe, undefined);
+  assert.equal(V.refresh, undefined);
   const local = await V.save(71, "本地副本", snapshot);
   const removed = await V.remove(71, local);
   assert.equal(removed.key, local.key);

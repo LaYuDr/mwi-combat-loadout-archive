@@ -103,21 +103,12 @@
 
         const menuDrawer = (this.state.menuOpen || this.state.removing) && h("div", { className: "mwi-virtual-drawer" },
           h("div", { className: "mwi-virtual-meta-row" },
-            h("span", { className: "mwi-virtual-meta", title: "上次读取：" + new Date(entry.checked).toLocaleString() },
-              (board ? "同步于 " : "保存于 ") + formatTime(entry.checked)),
-            board && h("a", {
-              href: "https://clipboard.im/" + board, target: "_blank", rel: "noopener noreferrer",
-              className: "mwi-virtual-link"
-            }, "来源剪贴板")),
+            h("span", { className: "mwi-virtual-meta", title: new Date(entry.checked).toLocaleString() },
+              "保存于 " + formatTime(entry.checked))),
           !this.state.removing
             ? h("div", { className: "mwi-virtual-actions" },
                 scene && btn("分享", () => this.setState({
                   expanded: true, menuOpen: false, adoptOpen: false, shareText: app.VirtualDraft.share(scene), notice: ""
-                })),
-                board && btn("检查更新", () => this.run(async () => {
-                  await app.Virtual.refresh(owner, entry);
-                  await reload();
-                  if (this.alive) this.setState({ menuOpen: false });
                 })),
                 board && scene && btn("另存为本地副本", () => this.run(async () => {
                   const copyName = (scene.native ? scene.snapshot.raw.name : scene.name).slice(0, 60);
@@ -128,9 +119,9 @@
                     this.flashNotice("已存为本地副本");
                   }
                 })),
-                btn(board ? "取消订阅" : "移除", () => this.setState({ removing: true }), "mwi-overview-danger-ghost"))
+                btn("移除", () => this.setState({ removing: true }), "mwi-overview-danger-ghost"))
             : h("div", { className: "mwi-virtual-confirm" },
-                h("span", null, board ? "取消订阅并移除缓存？" : "移除这份虚拟配装？"),
+                h("span", null, board ? "移除这份本地快照？" : "移除这份虚拟配装？"),
                 h("div", { className: "mwi-virtual-actions" },
                   btn("保留", () => this.setState({ removing: false })),
                   btn("确认移除", () => this.run(async () => {
@@ -209,9 +200,7 @@
                 }, h("path", { d: "M6 4l4 4-4 4" })),
                 nativeIcons?.[scene?.snapshot.raw.actionTypeHrid || ""],
                 h("span", { className: "mwi-overview-name" }, title),
-                (entry.error || board) && h("span", {
-                  className: "mwi-virtual-tag" + (entry.error ? " mwi-virtual-warning" : "")
-                }, entry.error ? "缓存" : "订阅"))),
+                board && h("span", { className: "mwi-virtual-tag" }, "本地快照"))),
             h("div", { className: "mwi-overview-card-actions" },
               scene && !board && btn("编辑", () => this.props.onEdit(entry, scene), "mwi-overview-scenes-btn"),
               scene && h("button", {
@@ -233,9 +222,6 @@
                 })
               }, "⋯"))),
           this.state.expanded && h("div", { className: "mwi-virtual-body" },
-            entry.error && h("div", { className: "mwi-virtual-error" },
-              h("span", null, "更新失败：" + entry.error),
-              board && btn("重试", () => this.run(async () => { await app.Virtual.refresh(owner, entry); await reload(); }))),
             sceneSwitcher,
             adoptDrawer,
             menuDrawer,
@@ -246,7 +232,7 @@
             }, this.state.notice),
             scene
               ? h(Snapshot, { snapshot: scene.snapshot, nativeProps, getCatalog: this.props.getCatalog })
-              : h("p", { className: "mwi-virtual-empty" }, "来源暂无可显示的配装内容。")));
+              : h("p", { className: "mwi-virtual-empty" }, "这份快照没有保存配装内容。")));
       }
     }
 
@@ -271,22 +257,22 @@
 
     return class VirtualPanel extends React.Component {
       state = {
-        entries: [], input: "", notice: "", noticeError: false, exported: false, busy: false, loading: true,
-        subscribeOpen: false, editor: null, importOpen: false, importText: "",
+        entries: [], notice: "", noticeError: false, exported: false, busy: false, loading: true,
+        editor: null, importOpen: false, importText: "",
         draft: null, undo: null
       };
       componentDidMount() {
         this.alive = true;
         const draft = app.VirtualDraft?.readDraft?.(this.props.owner) || null;
         if (draft) this.setState({ draft });
-        this.unwatch = app.Virtual.watch?.(() => this.reload());
-        this.check();
-        this.timer = setInterval(() => this.check(), 30000);
+        this.unwatch = app.Virtual.watch(scope => {
+          if (scope === location.origin + "|" + this.props.owner) this.reload().catch(error => this.fail(error));
+        });
+        this.reload().catch(error => this.fail(error));
       }
       componentWillUnmount() {
         this.alive = false;
         this.unwatch?.();
-        clearInterval(this.timer);
         clearTimeout(this.exportTimer);
         clearTimeout(this.noticeTimer);
         app.VirtualTooltip?.hide?.();
@@ -314,31 +300,6 @@
           }
         }
       };
-      async check() {
-        if (this.checking) return;
-        this.checking = true;
-        try {
-          const entries = await app.Virtual.list(this.props.owner);
-          for (const entry of entries) {
-            if (!this.alive || document.hidden || root.navigator.onLine === false) break;
-            if (entry.board && Date.now() - (entry.attempted || 0) >= 300000)
-              await app.Virtual.refresh(this.props.owner, entry);
-          }
-          await this.reload();
-        } catch (error) { this.fail(error); }
-        finally { this.checking = false; }
-      }
-      subscribe = async event => {
-        event.preventDefault();
-        if (this.state.busy) return;
-        this.setState({ busy: true, notice: "", noticeError: false });
-        try {
-          await app.Virtual.subscribe(this.props.owner, this.state.input);
-          await this.reload();
-          if (this.alive) this.setState({ input: "", subscribeOpen: false, notice: "" });
-        } catch (error) { this.fail(error); }
-        finally { if (this.alive) this.setState({ busy: false }); }
-      };
       edit = (entry = null, scene = null, draft = null) => {
         if (this.state.editor) {
           this.setState({ notice: "请先保存或取消当前编辑。", noticeError: true });
@@ -348,7 +309,7 @@
         try {
           this.setState({
             editor: { entry, scene, draft, catalog: this.props.getCatalog() },
-            notice: "", noticeError: false, importOpen: false, subscribeOpen: false
+            notice: "", noticeError: false, importOpen: false
           });
         } catch (error) { this.fail(error); }
       };
@@ -377,7 +338,7 @@
       };
       saveDraft = async (title, snapshot, asNew = false, expected = null) => {
         const { owner } = this.props, editor = this.state.editor;
-        if (app.Adapter.characterContext(false)?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
+        if (app.Adapter.characterContext()?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
         if (editor.entry && !asNew) await app.Virtual.update(owner, editor.entry, title, snapshot);
         else await app.Virtual.save(owner, title, snapshot, expected);
         app.VirtualDraft?.clearDraft?.(owner);
@@ -419,7 +380,7 @@
         const key = this.props.owner + "|" + this.state.importText;
         const expected = this.state.importOverwrite?.key === key ? this.state.importOverwrite.existing : null;
         try {
-          if (app.Adapter.characterContext(false)?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
+          if (app.Adapter.characterContext()?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
           const text = this.state.importText;
           let parsedJson = null;
           try { parsedJson = JSON.parse(text); } catch (_) { /* Validated below. */ }
@@ -461,14 +422,14 @@
         finally { input.value = ""; if (this.alive) this.setState({ busy: false }); }
       };
       render() {
-        const { entries, loading, subscribeOpen, importOpen, editor, draft, undo, input, notice, noticeError, busy } = this.state;
+        const { entries, loading, importOpen, editor, draft, undo, notice, noticeError, busy } = this.state;
         return h("section", { id: "mwi-virtual-section", className: "mwi-virtual-panel", "aria-label": "虚拟配装" },
           h("div", { className: "mwi-virtual-head" },
             h("div", { className: "mwi-virtual-head-left" },
               h("h2", null, "虚拟配装"),
               entries.length > 0 && h("span", { className: "mwi-overview-scene-count" }, String(entries.length)),
-              !loading && !entries.length && !subscribeOpen && !importOpen && !editor && !draft && !undo &&
-                h("span", { className: "mwi-virtual-empty-inline" }, "暂无副本或订阅")),
+              !loading && !entries.length && !importOpen && !editor && !draft && !undo &&
+                h("span", { className: "mwi-virtual-empty-inline" }, "暂无虚拟配装")),
             h("div", { className: "mwi-virtual-actions" },
               h("button", {
                 type: "button",
@@ -481,20 +442,13 @@
                 className: "mwi-overview-button mwi-overview-ghost-btn" + (importOpen ? " mwi-overview-scenes-active" : ""),
                 "aria-expanded": importOpen,
                 disabled: Boolean(editor),
-                onClick: () => this.setState({ importOpen: !importOpen, subscribeOpen: false, notice: "", importOverwrite: null })
+                onClick: () => this.setState({ importOpen: !importOpen, notice: "", importOverwrite: null })
               }, "导入分享"),
-              h("button", {
-                type: "button",
-                className: "mwi-overview-button mwi-overview-ghost-btn" + (subscribeOpen ? " mwi-overview-scenes-active" : ""),
-                "aria-expanded": subscribeOpen,
-                disabled: Boolean(editor),
-                onClick: () => this.setState({ subscribeOpen: !subscribeOpen, importOpen: false, notice: "" })
-              }, "+ 订阅配装"),
               entries.length > 0 && h("button", {
                 type: "button",
                 className: "mwi-overview-button mwi-overview-ghost-btn mwi-overview-copy-btn" + (this.state.exported ? " is-copied" : ""),
                 disabled: busy,
-                title: "导出全部虚拟配装与订阅备份",
+                title: "导出全部虚拟配装备份",
                 onClick: this.exportAll
               }, this.state.exported ? "已导出" : "导出备份"))),
 
@@ -552,24 +506,6 @@
                 h("button", {
                   type: "submit", className: "mwi-overview-button mwi-overview-primary", disabled: busy, style: { minWidth: "9em" }
                 }, this.state.importOverwrite ? "再次点击覆盖" : "导入为新配装")))),
-
-          subscribeOpen && h("form", {
-            className: "mwi-virtual-subscribe",
-            onSubmit: this.subscribe,
-            onKeyDown: e => { if (e.key === "Escape") { e.stopPropagation(); this.setState({ subscribeOpen: false, notice: "" }); } }
-          },
-            h("input", {
-              "aria-label": "配装分享地址",
-              placeholder: "粘贴 clipboard.im 分享地址或 ID",
-              value: input,
-              onChange: e => this.setState({ input: e.target.value }),
-              required: true
-            }),
-            h("button", { type: "submit", className: "mwi-overview-button mwi-overview-primary", disabled: busy }, busy ? "读取中…" : "订阅"),
-            h("button", {
-              type: "button", className: "mwi-overview-button mwi-overview-ghost-btn", disabled: busy,
-              onClick: () => this.setState({ subscribeOpen: false, notice: "" })
-            }, "取消")),
 
           notice && h("p", {
             role: "status",

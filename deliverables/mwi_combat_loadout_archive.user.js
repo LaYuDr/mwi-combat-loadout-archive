@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.21
+// @version      0.2.22
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -12,7 +12,6 @@
 // @match        https://milkywayidle.com/game*
 // @match        https://www.milkywayidlecn.com/game*
 // @match        https://milkywayidlecn.com/game*
-// @connect      clipboard.im
 // @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -509,7 +508,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.21","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.22","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -517,40 +516,6 @@ request: typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null}); }
 })();
 
 // LAYU_USAGE_END mwi_loadout
-
-(function () {
-// Expose only the fixed-host read used by existing shared-loadout subscriptions.
-function mwiLoadoutReadShare(name) {
-  const match = typeof name === "string" && /^([1-9]\d*)loadout([1-9]\d*)$/.exec(name);
-  if (!match || !match.slice(1).every(value => Number.isSafeInteger(Number(value)))) {
-    throw Error("配装分享地址无效。");
-  }
-  return new Promise((resolve, reject) => {
-    GM_xmlhttpRequest({
-      url: "https://clipboard.im/api/clipboard/" + name,
-      method: "GET", anonymous: true, nocache: true, redirect: "error", timeout: 12000,
-      headers: { Accept: "application/json" },
-      onload(response) {
-        try {
-          if (response.status < 200 || response.status >= 300) throw Error("剪贴板返回 HTTP " + response.status);
-          if (response.responseText.length > 12000000) throw Error("剪贴板内容过大。");
-          const data = JSON.parse(response.responseText);
-          if (data.clip_name !== name || data.has_password !== false || !Array.isArray(data.files) ||
-              data.files.length || !(data.text_content === null || typeof data.text_content === "string")) {
-            throw Error("剪贴板已加密、含文件或格式不兼容。");
-          }
-          resolve(data.text_content ?? "");
-        } catch (error) { reject(error); }
-      },
-      onerror: () => reject(Error("无法连接 clipboard.im，请检查网络或脚本权限。")),
-      ontimeout: () => reject(Error("剪贴板请求超时。")),
-      onabort: () => reject(Error("剪贴板请求已中断。"))
-    });
-  });
-}
-
-if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = mwiLoadoutReadShare;
-})();
 // MWI_COMBAT_LOADOUT_ARCHIVE_RUNTIME
 // ---- scene_core.js ----
 (function (root) {
@@ -1499,8 +1464,8 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     }
     return contexts;
   }
-  function characterContext(listLoadouts = true) {
-    let character, dict;
+  function characterContext() {
+    let character;
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
     for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
@@ -1508,22 +1473,15 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       if (state?.characterItemMap && state.character) {
         if (state.isLoading || state.isFullDisconnected) return null;
         character = state.character.id;
-        dict = state.characterLoadoutDict;
         break;
       }
     }
-    if (!character || listLoadouts && !dict) {
+    if (!character) {
       const panel = visibleLoadoutPanel();
       const props = (panel ? loadoutController(panel) : actionContexts()[0]?.controller)?.props;
-      if (!character || props?.characterInfo?.characterID === character) {
-        character = props?.characterInfo?.characterID;
-        dict = props?.characterLoadoutDict;
-      }
+      character = props?.characterInfo?.characterID;
     }
-    if (!Number.isSafeInteger(character) || character <= 0) return null;
-    if (!listLoadouts) return { character };
-    const loadoutIds = Object.values(dict || {}).map(row => row?.id).filter(id => Number.isSafeInteger(id) && id > 0);
-    return { character, loadoutIds: dict ? loadoutIds : null, loadouts: dict };
+    return Number.isSafeInteger(character) && character > 0 ? { character } : null;
   }
   function currentCharacterName(ctx) {
     const expected = ctx?.props?.characterInfo?.characterID;
@@ -1539,13 +1497,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     }
     return "";
   }
-  function nativeSnapshot(character, id) {
-    const ctx = characterContext();
-    if (ctx?.character !== character || ctx.loadouts?.[id]?.id !== id)
-      throw Error("当前原生配装尚未完整加载，请稍后重试。");
-    return app.Core.snapshot(ctx.loadouts[id]);
-  }
-  app.Adapter = Object.freeze({ currentCharacterName, nativeSnapshot, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
+  app.Adapter = Object.freeze({ currentCharacterName, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
 })(globalThis);
 
 // ---- scene_store.js ----
@@ -1624,33 +1576,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     });
   }
   function revise(before) {
-    return { ...before, updatedAt: Math.max(Date.now(), before.updatedAt + 1), revision: crypto.randomUUID(),
-      ancestors: [...new Set([...(before.ancestors || []), before.revision])] };
-  }
-  function resolveConflict(ctx, main, copy, choice) {
-    return transaction(ctx.scope, "readwrite", (rows, store) => {
-      const pair = app.Cloud.conflictPairs(rows).find(([a, b]) => a.id === main.id && b.id === copy.id);
-      if (!pair || pair[0].revision !== main.revision || pair[1].revision !== copy.revision)
-        throw Error("这两个版本已有变化，请重新读取后再比较。");
-      const [a, b] = pair;
-      const retired = revise(b);
-      delete retired.conflictOf;
-      const originalName = b.name.replace(/（冲突副本）$/, "") || "子方案";
-      if (choice === "both") {
-        let index = 2;
-        do { retired.name = originalName.slice(0, 48) + "（版本 " + index++ + "）"; }
-        while (rows.some(row => row.id !== b.id && !row.removedAt && row.name === retired.name));
-      } else if (choice === "a" || choice === "b") {
-        const updated = revise(a);
-        if (choice === "b") {
-          Object.assign(updated, { name: originalName, snapshot: b.snapshot, removedAt: b.removedAt });
-          if (updated.removedAt == null) unique(rows.filter(row => row.id !== b.id), updated.name, a.id);
-        }
-        store.put(updated);
-        retired.removedAt = retired.updatedAt;
-      } else throw Error("请选择要保留的版本。");
-      store.put(retired);
-    });
+    return { ...before, updatedAt: Math.max(Date.now(), before.updatedAt + 1), revision: crypto.randomUUID() };
   }
   async function mutate(ctx, expected, action, value) {
     return transaction(ctx.scope, "readwrite", (rows, store) => {
@@ -1703,29 +1629,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       return added.length + updated.length;
     });
   }
-  async function mergeCloud(owner, loadoutId, remote, merge) {
-    const scope = owner + "|" + loadoutId;
-    if (!remote.length) {
-      return transaction(scope, "readonly", local => ({ scenes: merge(local, remote), changed: [] }));
-    }
-    return transaction(scope, "readwrite", (local, store) => {
-      const previous = new Map(local.map(row => [row.id, row]));
-      const scenes = merge(local, remote);
-      const changed = new Set();
-      for (const scene of scenes) {
-        if (scene.parentId !== loadoutId) throw Error("子方案不属于当前配装。");
-        const before = previous.get(scene.id);
-        if (before && before.scope !== scope) throw Error("方案编号与本机父配装冲突。");
-        if (before && before.revision === scene.revision && before.conflictOf === scene.conflictOf &&
-            Core().stable(before.ancestors || []) === Core().stable(scene.ancestors || [])) continue;
-        const row = { ...scene, owner, scope };
-        if (before) store.put(row);
-        else store.add(row); // Never replace an ID belonging to another character.
-        changed.add(scope);
-      }
-      return { scenes, changed: [...changed] };
-    });
-  }
   async function counts(owner) {
     const db = await open();
     return new Promise((resolve, reject) => {
@@ -1743,7 +1646,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       tx.onabort = tx.onerror = () => reject(Error("无法读取子方案数量。"));
     });
   }
-  app.Store = Object.freeze({ resolveConflict, mergeCloud, counts, subscribe, list: scope => transaction(scope, "readonly", rows => rows), create, mutate, importBackup,
+  app.Store = Object.freeze({ counts, subscribe, list: scope => transaction(scope, "readonly", rows => rows), create, mutate, importBackup,
     exportBackup: (ctx, rows) => JSON.stringify({ format: "mwi-layu-loadout-scenes", schemaVersion: 1, scope: ctx.scope,
       scenes: rows.filter(row => !row.removedAt).map(({ name, snapshot }) => ({ name, snapshot })) }, null, 2) });
 })(globalThis);
@@ -1755,12 +1658,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
   const prefix = "mwi-layu:action-loadouts:v1:";
   const field = "selectedCharacterLoadoutId";
   const sessions = new Map();
-  // Only keep keys for one character. Values are read at export time so a
-  // queued storage event cannot publish an obsolete selection for a known key.
-  let cloudIndex = null;
-  root.addEventListener?.("storage", event => {
-    if (event.key === null || event.key.startsWith(prefix)) cloudIndex = null;
-  });
   const id = value => Number.isSafeInteger(value) && value >= 0;
   function scope(props, state) {
     const action = props?.actionDetail, character = props?.characterInfo?.characterID;
@@ -1800,7 +1697,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       try { previous = read(key); } catch (_) { /* An explicit choice repairs a malformed local preference. */ }
       const updatedAt = Math.max(Date.now(), (previous?.updatedAt || 0) + 1);
       localStorage.setItem(key, JSON.stringify({ version: 1, loadoutId: value, updatedAt }));
-      cloudIndex = null;
       clearNotice(session);
     } catch (_) { notice(session, "没能记住这次配装。当前选择仍可使用，请检查浏览器存储权限或空间后重新选择。"); }
   }
@@ -1911,104 +1807,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     document.addEventListener("visibilitychange", tick);
     tick(); setInterval(tick, 650);
   }
-  function keysByLoadout(character) {
-    const now = Date.now();
-    if (cloudIndex?.character === character && now < cloudIndex.expires) return cloudIndex.groups;
-    const groups = new Map();
-    const base = prefix + JSON.stringify([location.origin, character]).slice(0, -1) + ",";
-    for (let i = 0, count = localStorage.length; i < count; i++) {
-      const key = localStorage.key(i);
-      if (!key?.startsWith(base)) continue;
-      let row;
-      try { row = JSON.parse(localStorage.getItem(key)); } catch (error) {
-        if (error instanceof SyntaxError) continue;
-        throw error;
-      }
-      if (row?.version !== 1 || !id(row.loadoutId)) continue;
-      if (!groups.has(row.loadoutId)) groups.set(row.loadoutId, new Set());
-      groups.get(row.loadoutId).add(key);
-    }
-    if (root.addEventListener) cloudIndex = { character, groups, expires: now + 30000 };
-    return groups;
-  }
-  function mergeCloud(character, loadoutId, incoming) {
-    for (const row of incoming) {
-      const key = prefix + JSON.stringify([location.origin, character, row.type, row.action]);
-      const before = read(key);
-      const updatedAt = before?.updatedAt ?? 0;
-      if (before && (updatedAt > row.updatedAt ||
-          updatedAt === row.updatedAt && before.loadoutId >= row.loadoutId)) continue;
-      localStorage.setItem(key, JSON.stringify({ version: 1, loadoutId: row.loadoutId, updatedAt: row.updatedAt }));
-      if (cloudIndex?.character === character) {
-        const groups = cloudIndex.groups;
-        if (before) groups.get(before.loadoutId)?.delete(key);
-        if (!groups.has(loadoutId)) groups.set(loadoutId, new Set());
-        groups.get(loadoutId).add(key);
-      }
-      for (const session of sessions.values()) {
-        if (session.key === key) { session.revision++; session.key = null; restore(session); }
-      }
-    }
-    const keys = keysByLoadout(character).get(loadoutId);
-    if (!keys) return [];
-    const memories = [];
-    for (const key of [...keys].sort()) {
-      const row = read(key);
-      if (row?.loadoutId !== loadoutId) continue;
-      const [, , type, action] = JSON.parse(key.slice(prefix.length));
-      memories.push({ type, action, loadoutId, updatedAt: row.updatedAt ?? 0 });
-    }
-    return memories;
-  }
-  app.ActionMemory = Object.freeze({ start, tick, mergeCloud });
-})(globalThis);
-
-// ---- share_format.js ----
-(function (root) {
-  "use strict";
-  const app = root.MWILoadoutScenes;
-  const format = "mwi-layu-loadouts-cloud";
-  const uuid = value => typeof value === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
-  const time = value => Number.isSafeInteger(value) && value >= 0;
-  function scene(row) {
-    if (!row || !uuid(row.id) || !uuid(row.revision) || !time(row.createdAt) || !time(row.updatedAt) ||
-        !(row.removedAt === null || time(row.removedAt)) || typeof row.name !== "string" ||
-        !(row.ancestors === undefined || Array.isArray(row.ancestors) && row.ancestors.every(uuid))) throw Error("分享子方案格式无效。");
-    const snapshot = app.Core.validateSnapshot(row.snapshot);
-    if (snapshot.raw.id !== row.parentId) throw Error("分享子方案父配装不匹配。");
-    return { id: row.id, parentId: row.parentId, name: app.Core.name(row.name), revision: row.revision,
-      ...(uuid(row.conflictOf) && row.conflictOf !== row.id ? { conflictOf: row.conflictOf } : {}),
-      createdAt: row.createdAt, updatedAt: row.updatedAt, removedAt: row.removedAt, snapshot,
-      ancestors: [...new Set(row.ancestors || [])].sort() };
-  }
-  function memory(row) {
-    if (!/^\/action_types\/[a-z0-9_]+$/.test(row?.type) || !/^\/actions\/(?:[a-z0-9_]+\/)*[a-z0-9_]+$/.test(row?.action) ||
-        !time(row.loadoutId) || !time(row.updatedAt)) throw Error("行动配装记录无效。");
-    return { type: row.type, action: row.action, loadoutId: row.loadoutId, updatedAt: row.updatedAt };
-  }
-  const occupied = message => Object.assign(Error(message), { code: "BOARD_OCCUPIED" });
-  function parse(character, loadoutId, text) {
-    if (text === "") return { scenes: [], memories: [], native: null };
-    let doc;
-    try { if (text.length <= 5000000) doc = JSON.parse(text); } catch (_) { /* Report incompatible share content. */ }
-    if (doc?.format !== format || ![2, 3].includes(doc.version) || doc.character !== character || doc.loadoutId !== loadoutId ||
-        !Array.isArray(doc.scenes) || !Array.isArray(doc.memories)) throw occupied("剪贴板已有其他内容或版本不兼容。");
-    const scenes = doc.scenes.map(scene);
-    if (new Set(scenes.map(row => row.id)).size !== scenes.length) throw Error("分享方案编号重复。");
-    const memories = doc.memories.map(memory);
-    if (scenes.some(row => row.parentId !== loadoutId) || memories.some(row => row.loadoutId !== loadoutId)) {
-      throw occupied("剪贴板含其他配装的数据。");
-    }
-    let native = null;
-    if (doc.native != null) {
-      if (doc.version !== 3 || !time(doc.native.updatedAt)) throw occupied("分享中的原生配装格式无效。");
-      const snapshot = app.Core.validateSnapshot(doc.native.snapshot);
-      if (!loadoutId || snapshot.raw.id !== loadoutId) throw occupied("分享中的原生配装编号不匹配。");
-      native = { snapshot, updatedAt: doc.native.updatedAt };
-    }
-    return { scenes, memories, native };
-  }
-  app.ShareFormat = Object.freeze({ format, parse, scene, memory, time });
+  app.ActionMemory = Object.freeze({ start, tick });
 })(globalThis);
 
 // ---- virtual_loadouts.js ----
@@ -2016,8 +1815,9 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
   "use strict";
   const app = root.MWILoadoutScenes;
   let opening;
-  const pending = new Map();
   const listeners = new Set();
+  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-virtual-loadouts") : null;
+  channel?.addEventListener("message", event => emitChange(event.data));
   function watch(fn) {
     listeners.add(fn);
     return () => listeners.delete(fn);
@@ -2027,18 +1827,12 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       try { fn(scope); } catch (_) { /* Listener errors must not affect storage commits. */ }
     }
   }
-  function source(value) {
-    let name = String(value || "").trim();
-    if (name.startsWith("https://")) {
-      const url = new URL(name);
-      if (url.origin !== "https://clipboard.im" || url.search || url.hash || url.username || url.password)
-        throw Error("请使用配装助手复制的 clipboard.im 分享地址。");
-      name = url.pathname.replace(/^\//, "").replace(/\/$/, "");
-    }
-    const match = /^([1-9]\d*)loadout([1-9]\d*)$/.exec(name);
-    if (!match || !match.slice(1).every(v => Number.isSafeInteger(Number(v))))
-      throw Error("请粘贴配装助手的剪贴板地址或 ID，来源需要包含原生配装快照或子方案。");
-    return { board: name, character: Number(match[1]), loadoutId: Number(match[2]) };
+  // Historical backups use this identifier to group cached snapshots.
+  function cachedBoardId(value) {
+    const match = typeof value === "string" && /^([1-9]\d*)loadout([1-9]\d*)$/.exec(value);
+    if (!match || !match.slice(1).every(id => Number.isSafeInteger(Number(id))))
+      throw Error("备份中的快照来源编号无效。");
+    return value;
   }
   function open() {
     if (!opening) opening = new Promise((resolve, reject) => {
@@ -2065,7 +1859,10 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
         catch (error) { failure = error; tx.abort(); }
       };
       tx.oncomplete = () => {
-        if (mode === "readwrite") emitChange(owner);
+        if (mode === "readwrite") {
+          emitChange(owner);
+          channel?.postMessage(owner);
+        }
         resolve(result);
       };
       tx.onabort = tx.onerror = () => reject(failure || Error("虚拟配装保存失败，请检查存储空间后重试。"));
@@ -2073,44 +1870,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
   }
   const owner = character => location.origin + "|" + character;
   const list = character => transaction(owner(character), "readonly", rows => rows);
-  async function read(board) {
-    const parsed = source(board), io = root.__mwiLoadoutReadShare;
-    if (typeof io !== "function") throw Error("请更新开发加载器后刷新游戏页面。");
-    const text = await io(parsed.board); // Subscriptions always read, never write to the author's board.
-    const doc = app.ShareFormat.parse(parsed.character, parsed.loadoutId, text);
-    const scenes = doc.scenes.filter(row => row.removedAt == null);
-    if (doc.native) scenes.unshift({ id: "native:" + parsed.loadoutId, name: "当前配装 · " + doc.native.snapshot.raw.name,
-      snapshot: doc.native.snapshot, updatedAt: doc.native.updatedAt, native: true });
-    return scenes;
-  }
-  async function subscribe(character, input) {
-    const { board } = source(input), scope = owner(character);
-    const scenes = await read(board);
-    if (!scenes.length) throw Error("这个分享地址暂无可订阅的配装。");
-    return transaction(scope, "readwrite", (rows, store) => {
-      const existing = rows.find(row => row.board === board);
-      if (existing) return existing;
-      const row = { key: scope + "|" + board, token: crypto.randomUUID(), owner: scope,
-        board, scenes, checked: Date.now(), error: "", attempted: Date.now() };
-      store.add(row); return row;
-    });
-  }
-  function refresh(character, entry) {
-    if (!entry.board) return Promise.resolve();
-    if (pending.has(entry.key)) return pending.get(entry.key);
-    const task = (async () => {
-      let scenes, error = "";
-      try { scenes = await read(entry.board); }
-      catch (failure) { error = failure.message || "订阅更新失败"; }
-      return transaction(owner(character), "readwrite", (rows, store) => {
-        const current = rows.find(row => row.key === entry.key && row.token === entry.token);
-        if (!current) return;
-        store.put({ ...current, ...(scenes ? { scenes, checked: Date.now() } : {}),
-          attempted: Date.now(), error });
-      });
-    })().finally(() => pending.delete(entry.key));
-    pending.set(entry.key, task); return task;
-  }
   function save(character, title, snapshot, expected) {
     const validated = app.Core.validateSnapshot(snapshot), scope = owner(character);
     const row = { key: scope + "|" + crypto.randomUUID(), token: crypto.randomUUID(), owner: scope,
@@ -2142,7 +1901,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     });
   }
   function restore(character, entry) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (!entry || typeof entry.key !== "string" || typeof entry.token !== "string" || !Array.isArray(entry.scenes))
       throw Error("无法恢复这项虚拟配装。");
     const scope = owner(character);
@@ -2151,7 +1910,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       name: app.Core.name(row.name),
       snapshot: app.Core.validateSnapshot(row.snapshot)
     }));
-    const board = entry.board ? source(entry.board).board : null;
+    const board = entry.board ? cachedBoardId(entry.board) : null;
     const restored = {
       key: entry.key, token: entry.token, owner: scope, board,
       scenes: validatedScenes,
@@ -2175,7 +1934,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       format: "mwi-virtual-loadouts-backup",
       version: 1,
       entries: list.map(entry => entry.board ? {
-        board: source(entry.board).board,
+        board: cachedBoardId(entry.board),
         checked: Number.isSafeInteger(entry.checked) ? entry.checked : Date.now(),
         scenes: (entry.scenes || []).map(row => ({
           id: String(row.id || crypto.randomUUID()),
@@ -2191,7 +1950,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     }, null, 2);
   }
   async function importBackup(character, text, expected = []) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (typeof text !== "string" || text.length > 5000000) throw Error("备份超过 5 MB，未导入。");
     let data;
     try { data = JSON.parse(text); } catch (_) { throw Error("备份不是有效 JSON，未导入。"); }
@@ -2204,8 +1963,8 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     const parsed = data.entries.map(item => {
       if (!item || typeof item !== "object") throw Error("备份包含无效条目，未导入。");
       if (item.board) {
-        const board = source(item.board).board;
-        if (!Array.isArray(item.scenes)) throw Error("备份中的订阅条目格式无效，未导入。");
+        const board = cachedBoardId(item.board);
+        if (!Array.isArray(item.scenes)) throw Error("备份中的快照条目格式无效，未导入。");
         return {
           key: scope + "|" + board, token: crypto.randomUUID(), owner: scope, board,
           scenes: item.scenes.map(row => ({
@@ -2269,19 +2028,19 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     });
   }
   function update(character, entry, title, snapshot) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const validated = app.Core.validateSnapshot(snapshot), name = app.Core.name(title);
     return transaction(owner(character), "readwrite", (rows, store) => {
       const current = rows.find(row => row.key === entry.key && row.token === entry.token);
       if (!current) throw Error("这份虚拟配装已被移除，请另存为新配装。");
-      if (current.board) throw Error("订阅内容只读，请先另存为本地副本。");
+      if (current.board) throw Error("快照内容只读，请先另存为本地副本。");
       if (app.Core.stable(current.scenes) !== app.Core.stable(entry.scenes)) throw Error("配装已在其他页面修改，请保留草稿并另存为新配装。");
       const row = { ...current, checked: Date.now(), scenes: [{ ...current.scenes[0], name, snapshot: validated }] };
       store.put(row); return row;
     });
   }
   async function adopt(character, scene, raw, title) {
-    if (app.Adapter.characterContext(false)?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
+    if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     const snapshot = app.Core.validateSnapshot(scene.snapshot);
     if ((snapshot.raw.actionTypeHrid || "") !== (raw.actionTypeHrid || ""))
       throw Error("请选择相同类型的原生配装。");
@@ -2299,7 +2058,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
     }
     return row;
   }
-  app.Virtual = Object.freeze({ source, list, subscribe, refresh, save, update, remove, restore, exportBackup, importBackup, adopt, watch });
+  app.Virtual = Object.freeze({ list, save, update, remove, restore, exportBackup, importBackup, adopt, watch });
 })(globalThis);
 
 // ---- virtual_preview.js ----
@@ -3311,7 +3070,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                     }),
                     !candidates.length && h("p", { className: "mwi-virtual-empty" }, "没有匹配的物品")))),
 
-              notice && h("p", { role: "alert", className: "mwi-virtual-notice mwi-cloud-warning mwi-draft-alert" }, notice),
+              notice && h("p", { role: "alert", className: "mwi-virtual-notice mwi-virtual-warning mwi-draft-alert" }, notice),
 
               h("div", { className: "mwi-draft-footer" },
                 h("div", { className: "mwi-draft-batch" },
@@ -3333,7 +3092,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                     }
                   }))),
                 h("div", { className: "mwi-virtual-actions" },
-                  this.state.discard && h("span", { className: "mwi-cloud-warning mwi-virtual-hint" }, "放弃未保存修改？"),
+                  this.state.discard && h("span", { className: "mwi-virtual-warning mwi-virtual-hint" }, "放弃未保存修改？"),
                   this.state.discard && btn("继续编辑", () => this.setState({ discard: false }), { className: "mwi-overview-button mwi-overview-ghost-btn" }),
                   btn(this.state.discard ? "确认放弃" : "取消", this.requestClose,
                     { className: this.state.discard ? "mwi-overview-button mwi-overview-danger" : "mwi-overview-button mwi-overview-ghost-btn" }),
@@ -3456,21 +3215,12 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
 
         const menuDrawer = (this.state.menuOpen || this.state.removing) && h("div", { className: "mwi-virtual-drawer" },
           h("div", { className: "mwi-virtual-meta-row" },
-            h("span", { className: "mwi-virtual-meta", title: "上次读取：" + new Date(entry.checked).toLocaleString() },
-              (board ? "同步于 " : "保存于 ") + formatTime(entry.checked)),
-            board && h("a", {
-              href: "https://clipboard.im/" + board, target: "_blank", rel: "noopener noreferrer",
-              className: "mwi-virtual-link"
-            }, "来源剪贴板")),
+            h("span", { className: "mwi-virtual-meta", title: new Date(entry.checked).toLocaleString() },
+              "保存于 " + formatTime(entry.checked))),
           !this.state.removing
             ? h("div", { className: "mwi-virtual-actions" },
                 scene && btn("分享", () => this.setState({
                   expanded: true, menuOpen: false, adoptOpen: false, shareText: app.VirtualDraft.share(scene), notice: ""
-                })),
-                board && btn("检查更新", () => this.run(async () => {
-                  await app.Virtual.refresh(owner, entry);
-                  await reload();
-                  if (this.alive) this.setState({ menuOpen: false });
                 })),
                 board && scene && btn("另存为本地副本", () => this.run(async () => {
                   const copyName = (scene.native ? scene.snapshot.raw.name : scene.name).slice(0, 60);
@@ -3481,9 +3231,9 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                     this.flashNotice("已存为本地副本");
                   }
                 })),
-                btn(board ? "取消订阅" : "移除", () => this.setState({ removing: true }), "mwi-overview-danger-ghost"))
+                btn("移除", () => this.setState({ removing: true }), "mwi-overview-danger-ghost"))
             : h("div", { className: "mwi-virtual-confirm" },
-                h("span", null, board ? "取消订阅并移除缓存？" : "移除这份虚拟配装？"),
+                h("span", null, board ? "移除这份本地快照？" : "移除这份虚拟配装？"),
                 h("div", { className: "mwi-virtual-actions" },
                   btn("保留", () => this.setState({ removing: false })),
                   btn("确认移除", () => this.run(async () => {
@@ -3562,9 +3312,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                 }, h("path", { d: "M6 4l4 4-4 4" })),
                 nativeIcons?.[scene?.snapshot.raw.actionTypeHrid || ""],
                 h("span", { className: "mwi-overview-name" }, title),
-                (entry.error || board) && h("span", {
-                  className: "mwi-virtual-tag" + (entry.error ? " mwi-virtual-warning" : "")
-                }, entry.error ? "缓存" : "订阅"))),
+                board && h("span", { className: "mwi-virtual-tag" }, "本地快照"))),
             h("div", { className: "mwi-overview-card-actions" },
               scene && !board && btn("编辑", () => this.props.onEdit(entry, scene), "mwi-overview-scenes-btn"),
               scene && h("button", {
@@ -3586,9 +3334,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                 })
               }, "⋯"))),
           this.state.expanded && h("div", { className: "mwi-virtual-body" },
-            entry.error && h("div", { className: "mwi-virtual-error" },
-              h("span", null, "更新失败：" + entry.error),
-              board && btn("重试", () => this.run(async () => { await app.Virtual.refresh(owner, entry); await reload(); }))),
             sceneSwitcher,
             adoptDrawer,
             menuDrawer,
@@ -3599,7 +3344,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
             }, this.state.notice),
             scene
               ? h(Snapshot, { snapshot: scene.snapshot, nativeProps, getCatalog: this.props.getCatalog })
-              : h("p", { className: "mwi-virtual-empty" }, "来源暂无可显示的配装内容。")));
+              : h("p", { className: "mwi-virtual-empty" }, "这份快照没有保存配装内容。")));
       }
     }
 
@@ -3624,22 +3369,22 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
 
     return class VirtualPanel extends React.Component {
       state = {
-        entries: [], input: "", notice: "", noticeError: false, exported: false, busy: false, loading: true,
-        subscribeOpen: false, editor: null, importOpen: false, importText: "",
+        entries: [], notice: "", noticeError: false, exported: false, busy: false, loading: true,
+        editor: null, importOpen: false, importText: "",
         draft: null, undo: null
       };
       componentDidMount() {
         this.alive = true;
         const draft = app.VirtualDraft?.readDraft?.(this.props.owner) || null;
         if (draft) this.setState({ draft });
-        this.unwatch = app.Virtual.watch?.(() => this.reload());
-        this.check();
-        this.timer = setInterval(() => this.check(), 30000);
+        this.unwatch = app.Virtual.watch(scope => {
+          if (scope === location.origin + "|" + this.props.owner) this.reload().catch(error => this.fail(error));
+        });
+        this.reload().catch(error => this.fail(error));
       }
       componentWillUnmount() {
         this.alive = false;
         this.unwatch?.();
-        clearInterval(this.timer);
         clearTimeout(this.exportTimer);
         clearTimeout(this.noticeTimer);
         app.VirtualTooltip?.hide?.();
@@ -3667,31 +3412,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
           }
         }
       };
-      async check() {
-        if (this.checking) return;
-        this.checking = true;
-        try {
-          const entries = await app.Virtual.list(this.props.owner);
-          for (const entry of entries) {
-            if (!this.alive || document.hidden || root.navigator.onLine === false) break;
-            if (entry.board && Date.now() - (entry.attempted || 0) >= 300000)
-              await app.Virtual.refresh(this.props.owner, entry);
-          }
-          await this.reload();
-        } catch (error) { this.fail(error); }
-        finally { this.checking = false; }
-      }
-      subscribe = async event => {
-        event.preventDefault();
-        if (this.state.busy) return;
-        this.setState({ busy: true, notice: "", noticeError: false });
-        try {
-          await app.Virtual.subscribe(this.props.owner, this.state.input);
-          await this.reload();
-          if (this.alive) this.setState({ input: "", subscribeOpen: false, notice: "" });
-        } catch (error) { this.fail(error); }
-        finally { if (this.alive) this.setState({ busy: false }); }
-      };
       edit = (entry = null, scene = null, draft = null) => {
         if (this.state.editor) {
           this.setState({ notice: "请先保存或取消当前编辑。", noticeError: true });
@@ -3701,7 +3421,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
         try {
           this.setState({
             editor: { entry, scene, draft, catalog: this.props.getCatalog() },
-            notice: "", noticeError: false, importOpen: false, subscribeOpen: false
+            notice: "", noticeError: false, importOpen: false
           });
         } catch (error) { this.fail(error); }
       };
@@ -3730,7 +3450,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
       };
       saveDraft = async (title, snapshot, asNew = false, expected = null) => {
         const { owner } = this.props, editor = this.state.editor;
-        if (app.Adapter.characterContext(false)?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
+        if (app.Adapter.characterContext()?.character !== owner) throw Error("角色已变化，请重新打开配装总览。");
         if (editor.entry && !asNew) await app.Virtual.update(owner, editor.entry, title, snapshot);
         else await app.Virtual.save(owner, title, snapshot, expected);
         app.VirtualDraft?.clearDraft?.(owner);
@@ -3772,7 +3492,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
         const key = this.props.owner + "|" + this.state.importText;
         const expected = this.state.importOverwrite?.key === key ? this.state.importOverwrite.existing : null;
         try {
-          if (app.Adapter.characterContext(false)?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
+          if (app.Adapter.characterContext()?.character !== this.props.owner) throw Error("角色已变化，请重新打开配装总览。");
           const text = this.state.importText;
           let parsedJson = null;
           try { parsedJson = JSON.parse(text); } catch (_) { /* Validated below. */ }
@@ -3814,14 +3534,14 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
         finally { input.value = ""; if (this.alive) this.setState({ busy: false }); }
       };
       render() {
-        const { entries, loading, subscribeOpen, importOpen, editor, draft, undo, input, notice, noticeError, busy } = this.state;
+        const { entries, loading, importOpen, editor, draft, undo, notice, noticeError, busy } = this.state;
         return h("section", { id: "mwi-virtual-section", className: "mwi-virtual-panel", "aria-label": "虚拟配装" },
           h("div", { className: "mwi-virtual-head" },
             h("div", { className: "mwi-virtual-head-left" },
               h("h2", null, "虚拟配装"),
               entries.length > 0 && h("span", { className: "mwi-overview-scene-count" }, String(entries.length)),
-              !loading && !entries.length && !subscribeOpen && !importOpen && !editor && !draft && !undo &&
-                h("span", { className: "mwi-virtual-empty-inline" }, "暂无副本或订阅")),
+              !loading && !entries.length && !importOpen && !editor && !draft && !undo &&
+                h("span", { className: "mwi-virtual-empty-inline" }, "暂无虚拟配装")),
             h("div", { className: "mwi-virtual-actions" },
               h("button", {
                 type: "button",
@@ -3834,20 +3554,13 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                 className: "mwi-overview-button mwi-overview-ghost-btn" + (importOpen ? " mwi-overview-scenes-active" : ""),
                 "aria-expanded": importOpen,
                 disabled: Boolean(editor),
-                onClick: () => this.setState({ importOpen: !importOpen, subscribeOpen: false, notice: "", importOverwrite: null })
+                onClick: () => this.setState({ importOpen: !importOpen, notice: "", importOverwrite: null })
               }, "导入分享"),
-              h("button", {
-                type: "button",
-                className: "mwi-overview-button mwi-overview-ghost-btn" + (subscribeOpen ? " mwi-overview-scenes-active" : ""),
-                "aria-expanded": subscribeOpen,
-                disabled: Boolean(editor),
-                onClick: () => this.setState({ subscribeOpen: !subscribeOpen, importOpen: false, notice: "" })
-              }, "+ 订阅配装"),
               entries.length > 0 && h("button", {
                 type: "button",
                 className: "mwi-overview-button mwi-overview-ghost-btn mwi-overview-copy-btn" + (this.state.exported ? " is-copied" : ""),
                 disabled: busy,
-                title: "导出全部虚拟配装与订阅备份",
+                title: "导出全部虚拟配装备份",
                 onClick: this.exportAll
               }, this.state.exported ? "已导出" : "导出备份"))),
 
@@ -3906,24 +3619,6 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
                   type: "submit", className: "mwi-overview-button mwi-overview-primary", disabled: busy, style: { minWidth: "9em" }
                 }, this.state.importOverwrite ? "再次点击覆盖" : "导入为新配装")))),
 
-          subscribeOpen && h("form", {
-            className: "mwi-virtual-subscribe",
-            onSubmit: this.subscribe,
-            onKeyDown: e => { if (e.key === "Escape") { e.stopPropagation(); this.setState({ subscribeOpen: false, notice: "" }); } }
-          },
-            h("input", {
-              "aria-label": "配装分享地址",
-              placeholder: "粘贴 clipboard.im 分享地址或 ID",
-              value: input,
-              onChange: e => this.setState({ input: e.target.value }),
-              required: true
-            }),
-            h("button", { type: "submit", className: "mwi-overview-button mwi-overview-primary", disabled: busy }, busy ? "读取中…" : "订阅"),
-            h("button", {
-              type: "button", className: "mwi-overview-button mwi-overview-ghost-btn", disabled: busy,
-              onClick: () => this.setState({ subscribeOpen: false, notice: "" })
-            }, "取消")),
-
           notice && h("p", {
             role: "status",
             className: "mwi-virtual-notice mwi-virtual-panel-notice" + (noticeError ? " mwi-virtual-warning" : "")
@@ -3950,7 +3645,7 @@ if (typeof GM_xmlhttpRequest === 'function') globalThis.__mwiLoadoutReadShare = 
 (function (root) {
   "use strict";
   const app = root.MWILoadoutScenes;
-  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-subscribe {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .4rem;\n  margin-bottom: .7rem;\n  padding: .5rem .6rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-subscribe input { flex: 1 1 16rem; }\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-link { color: #9ecfff; text-decoration: none; }\n.mwi-virtual-link:hover { text-decoration: underline; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
+  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
   const marker = "data-mwi-loadout-overview";
   const collapseKey = owner => `mwi-layu:loadout-overview:collapsed:v1:${owner}`;
   const installed = new WeakMap();

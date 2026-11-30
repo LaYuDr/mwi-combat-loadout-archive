@@ -913,7 +913,7 @@
                     }),
                     !candidates.length && h("p", { className: "mwi-virtual-empty" }, "没有匹配的物品")))),
 
-              notice && h("p", { role: "alert", className: "mwi-virtual-notice mwi-cloud-warning mwi-draft-alert" }, notice),
+              notice && h("p", { role: "alert", className: "mwi-virtual-notice mwi-virtual-warning mwi-draft-alert" }, notice),
 
               h("div", { className: "mwi-draft-footer" },
                 h("div", { className: "mwi-draft-batch" },
@@ -935,7 +935,7 @@
                     }
                   }))),
                 h("div", { className: "mwi-virtual-actions" },
-                  this.state.discard && h("span", { className: "mwi-cloud-warning mwi-virtual-hint" }, "放弃未保存修改？"),
+                  this.state.discard && h("span", { className: "mwi-virtual-warning mwi-virtual-hint" }, "放弃未保存修改？"),
                   this.state.discard && btn("继续编辑", () => this.setState({ discard: false }), { className: "mwi-overview-button mwi-overview-ghost-btn" }),
                   btn(this.state.discard ? "确认放弃" : "取消", this.requestClose,
                     { className: this.state.discard ? "mwi-overview-button mwi-overview-danger" : "mwi-overview-button mwi-overview-ghost-btn" }),

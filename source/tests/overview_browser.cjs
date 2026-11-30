@@ -521,7 +521,6 @@ main{max-width:1320px;margin:auto}
 module.exports = async function checkOverviewWorkspace(browser, content, root, pass) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
   const errors = [];
-  const remoteBoards = new Map();
   const sharedSnapshot = {
     schemaVersion: 1,
     raw: {
@@ -537,30 +536,21 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
       abilityCombatTriggersMap: {}, consumableCombatTriggersMap: {}
     }
   };
-  remoteBoards.set("72loadout12", JSON.stringify({
-    format: "mwi-layu-loadouts-cloud", version: 3, character: 72, loadoutId: 12,
-    native: { snapshot: sharedSnapshot, updatedAt: Date.now() },
-    scenes: [{
-      id: "11111111-1111-4111-8111-111111111111",
-      revision: "22222222-2222-4222-8222-222222222222",
-      parentId: 12, name: "速刷变体", createdAt: 1, updatedAt: 2, removedAt: null,
-      snapshot: { schemaVersion: 1, raw: { ...sharedSnapshot.raw, drinkItemHrids: ["/items/tea", "", ""] } }
-    }],
-    memories: []
-  }));
+  const cachedBackup = JSON.stringify({
+    format: "mwi-virtual-loadouts-backup", version: 1, entries: [{
+      board: "72loadout12", scenes: [
+        { id: "native:12", name: "当前配装", native: true, snapshot: sharedSnapshot },
+        { id: "variant", name: "速刷变体", snapshot: { schemaVersion: 1, raw: { ...sharedSnapshot.raw, drinkItemHrids: ["/items/tea", "", ""] } } }
+      ]
+    }]
+  });
   await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: overviewFixture }));
   const shareRequests = [];
-  await context.exposeFunction("mockOverviewClipboard", (method, url, payload) => {
-    const name = url.split("/").pop();
-    shareRequests.push({ method, name, payload });
-    return {
-      status: 200,
-      responseText: JSON.stringify({ clip_name: name, has_password: false, files: [], text_content: remoteBoards.get(name) ?? null })
-    };
-  });
-  await context.addInitScript({
-    content: `window.GM_xmlhttpRequest=o=>window.mockOverviewClipboard(o.method,o.url,o.data).then(o.onload,o.onerror);` + content
-  });
+  await context.exposeFunction("recordShareRequest", url => shareRequests.push(url));
+  await context.addInitScript({ content: `window.GM_xmlhttpRequest=o=>{
+    if (new URL(o.url).hostname === "clipboard.im") window.recordShareRequest(o.url);
+    o.onerror?.();
+  };` + content });
 
   try {
     const page = await context.newPage();
@@ -633,10 +623,10 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     const virtualSection = page.locator("#mwi-virtual-section");
     await virtualSection.locator(".mwi-virtual-card").first().waitFor();
 
-    // Subscribe to 72loadout12 via on-demand subscribe bar.
-    await virtualSection.getByRole("button", { name: "+ 订阅配装" }).click();
-    await virtualSection.getByLabel("配装分享地址").fill("https://clipboard.im/72loadout12");
-    await virtualSection.getByRole("button", { name: "订阅", exact: true }).click();
+    assert.equal(await virtualSection.getByRole("button", { name: /订阅配装/ }).count(), 0);
+    await virtualSection.getByRole("button", { name: "导入分享" }).click();
+    await virtualSection.getByLabel("虚拟配装分享内容").fill(cachedBackup);
+    await virtualSection.getByRole("button", { name: "导入为新配装" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".mwi-virtual-card").length === 2);
 
     // Verify virtual preview rules: counts hidden, empty consumables bright (opacity 1), trigger gears hidden.
@@ -948,9 +938,8 @@ module.exports = async function checkOverviewWorkspace(browser, content, root, p
     assert.equal(await page.locator('[data-loadout-id="12"]').count(), 1);
 
     assert.deepEqual(errors, []);
-    assert.ok(shareRequests.length > 0, "subscribed links were read");
-    assert.ok(shareRequests.every(({method, name, payload}) => method === "GET" && name === "72loadout12" && payload == null));
-    pass("overview workspace, inline scenes, solo v2 import, virtual loadouts/subscriptions, life tool highlights, fold cleanup, and 1440px/390px layouts all pass");
+    assert.deepEqual(shareRequests, []);
+    pass("overview workspace, inline scenes, solo v2 import, virtual loadouts/cached snapshots, life tool highlights, fold cleanup, and 1440px/390px layouts all pass");
   } finally {
     await context.close();
   }
