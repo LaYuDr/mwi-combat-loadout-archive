@@ -64,11 +64,14 @@
       if (list.length > 3 || list.some(v => !(v === null || v === "" || hrid(v, "items")))) throw Error("消耗品槽位数据无法识别。");
     }
     for (const key of ["abilityCombatTriggersMap", "consumableCombatTriggersMap"]) {
-      // The verified native renderer treats an absent map/entry as an empty trigger list.
+      // The verified native renderer treats an absent or null map/entry as an empty trigger list.
       if (raw[key] === undefined || raw[key] === null) continue;
       if (!object(raw[key])) throw Error("触发条件数据不完整，未保存。");
       for (const [id, triggers] of Object.entries(raw[key])) {
-        if (!hrid(id, key === "abilityCombatTriggersMap" ? "abilities" : "items") || !Array.isArray(triggers) || triggers.length > 100)
+        if (!hrid(id, key === "abilityCombatTriggersMap" ? "abilities" : "items"))
+          throw Error("触发条件格式无法识别，未保存。");
+        if (triggers === null) continue;
+        if (!Array.isArray(triggers) || triggers.length > 100)
           throw Error("触发条件格式无法识别，未保存。");
         for (const trigger of triggers) {
           if (!object(trigger) || !hrid(trigger.dependencyHrid, "combat_trigger_dependencies") ||

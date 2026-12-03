@@ -75,9 +75,23 @@ test("highest enhancement compares item identity; exact enhancement compares lev
   b.wearableMap["/item_locations/two_hand"] = "71::/item_locations/two_hand::/items/another_bow::15";
   assert.equal(Core.diff(b, Core.snapshot(a))[0].kind, "equipment");
 });
-test("native absent trigger entries mean no additional conditions; unknown shape and unsafe payloads are rejected", () => {
+test("native absent or null trigger entries mean no additional conditions; unknown shape and unsafe payloads are rejected", () => {
   const a = raw(); a.abilityCombatTriggersMap = {}; delete a.consumableCombatTriggersMap;
   assert.deepEqual(Core.diff(a, Core.snapshot(a)), []);
+  const withNull = raw();
+  withNull.abilityCombatTriggersMap["/abilities/shot"] = null;
+  withNull.abilityCombatTriggersMap["/abilities/critical_aura"] = null;
+  withNull.consumableCombatTriggersMap["/items/yogurt"] = null;
+  const withEmpty = raw();
+  withEmpty.abilityCombatTriggersMap["/abilities/shot"] = [];
+  withEmpty.consumableCombatTriggersMap["/items/yogurt"] = [];
+  assert.deepEqual(Core.snapshot(withNull).raw, withNull);
+  assert.deepEqual(Core.diff(withNull, Core.snapshot(withEmpty)), []);
+  assert.deepEqual(Core.diff(withEmpty, Core.snapshot(withNull)), []);
+  const badTriggerObj = raw(); badTriggerObj.abilityCombatTriggersMap["/abilities/shot"] = {};
+  assert.throws(() => Core.snapshot(badTriggerObj), /触发条件格式无法识别/);
+  const badTriggerKey = raw(); badTriggerKey.abilityCombatTriggersMap[""] = null;
+  assert.throws(() => Core.snapshot(badTriggerKey), /触发条件格式无法识别/);
   const broken = raw(); delete broken.abilityMap;
   assert.throws(() => Core.snapshot(broken), /完整读取/);
   const unfinished = raw(); unfinished.abilityCombatTriggersMap["/abilities/shot"][0].dependencyHrid = "";

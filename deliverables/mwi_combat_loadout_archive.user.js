@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.24
+// @version      0.2.25
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -508,7 +508,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.24","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_loadout","name":"配装助手","version":"0.2.25","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -584,11 +584,14 @@ request: typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null}); }
       if (list.length > 3 || list.some(v => !(v === null || v === "" || hrid(v, "items")))) throw Error("消耗品槽位数据无法识别。");
     }
     for (const key of ["abilityCombatTriggersMap", "consumableCombatTriggersMap"]) {
-      // The verified native renderer treats an absent map/entry as an empty trigger list.
+      // The verified native renderer treats an absent or null map/entry as an empty trigger list.
       if (raw[key] === undefined || raw[key] === null) continue;
       if (!object(raw[key])) throw Error("触发条件数据不完整，未保存。");
       for (const [id, triggers] of Object.entries(raw[key])) {
-        if (!hrid(id, key === "abilityCombatTriggersMap" ? "abilities" : "items") || !Array.isArray(triggers) || triggers.length > 100)
+        if (!hrid(id, key === "abilityCombatTriggersMap" ? "abilities" : "items"))
+          throw Error("触发条件格式无法识别，未保存。");
+        if (triggers === null) continue;
+        if (!Array.isArray(triggers) || triggers.length > 100)
           throw Error("触发条件格式无法识别，未保存。");
         for (const trigger of triggers) {
           if (!object(trigger) || !hrid(trigger.dependencyHrid, "combat_trigger_dependencies") ||

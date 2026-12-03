@@ -6,6 +6,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.25] - 2026-12-03
+
+### Changed
+
+- 兼容游戏原生配装中为 null 的技能/消耗品触发条件条目，修复部分配装提示「触发条件格式无法识别，未保存」的问题。
+
 ## [0.2.24] - 2026-12-03
 
 ### Changed
