@@ -26,6 +26,44 @@ test("comparison finds skill order, food/drink/empty slots and full trigger chan
   b.abilityCombatTriggersMap["/abilities/shot"][0].value = 1;
   assert.ok(Core.diff(b, target).find(c => c.kind === "ability_trigger").to[0].value === 0);
 });
+test("labyrinth imports keep native badge, charm, consumables and triggers across subsequent changes", () => {
+  const current = raw(), badge = "/item_locations/trinket";
+  current.wearableMap[badge] = "71::/item_locations/inventory::/items/task_badge::4";
+  const charm = "/item_locations/charm";
+  current.wearableMap[charm] = "71::/item_locations/inventory::/items/expert_ranged_charm::5";
+  current.consumableCombatTriggersMap["/items/yogurt"] = current.abilityCombatTriggersMap["/abilities/shot"];
+  const data = { format: "mwi-vue-solo", version: 2, loadoutName: "自定义",
+    player: { equipment: {}, abilities: [], food: [], drinks: [], triggerMap: {} } };
+  for (const tag of [{ loadoutTag: "【迷宫】" }, { simulationSettings: { mode: "labyrinth" } }]) {
+    const target = Core.importSolo(JSON.stringify({ ...data, ...tag }), current, 71);
+    assert.equal(target.wearableMap[charm], current.wearableMap[charm]);
+    assert.equal(target.wearableMap[badge], current.wearableMap[badge]);
+    for (const key of ["foodItemHrids", "drinkItemHrids", "consumableCombatTriggersMap"])
+      assert.deepEqual(target[key], current[key]);
+    const later = raw();
+    later.foodItemHrids = []; later.drinkItemHrids = ["/items/tea"];
+    const changes = Core.diff(later, Core.snapshot(target));
+    const wearingCape = raw();
+    wearingCape.wearableMap["/item_locations/back"] = "71::/item_locations/inventory::/items/cape::3";
+    const capeChange = Core.diff(wearingCape, Core.snapshot(target), { ignoreHarmlessEmpty: true }).find(row => row.slot === "back");
+    assert.equal(capeChange, undefined);
+    for (const empty of [null, { itemHrid: "", enhancementLevel: 0 }]) {
+      const equipment = { back: empty };
+      const inherited = Core.importSolo(JSON.stringify({ ...data, ...tag, player: { ...data.player, equipment } }), wearingCape, 71);
+      assert.equal(inherited.wearableMap["/item_locations/back"], wearingCape.wearableMap["/item_locations/back"]);
+      assert.ok(!Core.diff(later, Core.snapshot(inherited)).some(row => row.slot === "back"));
+    }
+    const explicit = Core.importSolo(JSON.stringify({ ...data, ...tag, player: { ...data.player,
+      equipment: { back: { itemHrid: "/items/cape", enhancementLevel: 3 } } } }), current, 71);
+    assert.ok(Core.diff(current, Core.snapshot(explicit)).some(row => row.slot === "back"));
+    assert.ok(!Core.diff(wearingCape, Core.snapshot(explicit)).some(row => row.slot === "back"));
+    assert.ok(changes.some(row => row.slot === "main_hand"));
+    assert.ok(changes.some(row => row.kind === "ability"));
+    assert.ok(changes.every(row => row.slot !== "trinket" && row.slot !== "charm" && !/^(food|drink)/.test(row.kind)));
+  }
+  const ordinary = Core.importSolo(JSON.stringify({ ...data, loadoutName: "【迷宫】" }), current, 71);
+  assert.ok(Core.diff(current, Core.snapshot(ordinary)).some(row => row.kind === "food"));
+});
 test("highest enhancement compares item identity; exact enhancement compares level; inventory location does not create a false difference", () => {
   const a = raw(), b = raw();
   b.wearableMap["/item_locations/two_hand"] = "71::/item_locations/two_hand::/items/bow::12";

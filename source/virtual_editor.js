@@ -65,6 +65,8 @@
     const source = Core.validateSnapshot(snapshot).raw, raw = empty().raw;
     raw.name = Core.name(title); raw.actionTypeHrid = source.actionTypeHrid || "";
     raw.useExactEnhancement = source.useExactEnhancement;
+    if (Core.isLabyrinthLoadout(source)) raw.loadoutTag = source.loadoutTag;
+    if (source.keepCurrentCape === true && Core.isLabyrinthLoadout(source)) raw.keepCurrentCape = true;
     for (const [loc, hash] of Object.entries(source.wearableMap)) {
       const slot = loc.split("/").pop();
       const targetSlot = slot === "two_hand" ? "main_hand" : slot;
@@ -103,6 +105,7 @@
     const detail = data.items[hrid], type = detail?.equipmentDetail?.type?.split("/").pop();
     if (type !== slot && !(slot === "main_hand" && type === "two_hand")) throw Error("这件装备不适合当前槽位。");
     const n = enhanceable(detail) ? level(enhancement, data.maxLevel) : 0;
+    if (slot === "back") delete raw.keepCurrentCape;
     raw.wearableMap[location(slot)] = `0::${location(slot)}::${hrid}::${n}`;
     if (type === "two_hand") raw.wearableMap[location("off_hand")] = null;
     if (slot === "off_hand") {
@@ -926,6 +929,7 @@
                   btn("应用", () => this.change(next => {
                     const n = level(batch, data.maxLevel);
                     for (const [key, hash] of Object.entries(next.wearableMap)) {
+                      if (key === location("back") && Core.inheritsLabyrinthCape(next)) continue;
                       const item = Core.item(hash);
                       if (item && enhanceable(data.items[item.itemHrid])) equip(next, key.split("/").pop(), item.itemHrid, n, data);
                     }

@@ -57,7 +57,7 @@
   }
   const owner = character => location.origin + "|" + character;
   const list = character => transaction(owner(character), "readonly", rows => rows);
-  function save(character, title, snapshot, expected) {
+  function save(character, title, snapshot, expected, { fromShare = false } = {}) {
     const validated = app.Core.validateSnapshot(snapshot), scope = owner(character);
     const row = { key: scope + "|" + crypto.randomUUID(), token: crypto.randomUUID(), owner: scope,
       board: null, scenes: [{ id: crypto.randomUUID(), name: app.Core.name(title), snapshot: validated }],
@@ -72,7 +72,8 @@
           if (!expected || expected.key !== before.key || expected.token !== before.token ||
               app.Core.stable(expected.scenes) !== app.Core.stable(before.scenes))
             throw Object.assign(Error(`再次点击将覆盖“${row.scenes[0].name}”。`), { code: "NAME_EXISTS", existing: before });
-          const updated = { ...before, checked: Date.now(), scenes: [{ ...before.scenes[0], snapshot: validated }] };
+          const saved = fromShare ? mergeImportedSnapshot(validated, before.scenes[0]) : validated;
+          const updated = { ...before, checked: Date.now(), scenes: [{ ...before.scenes[0], snapshot: saved }] };
           store.put(updated); return updated;
         }
         if (expected) throw Error("待覆盖的虚拟配装已变化，请重新保存。");
@@ -136,6 +137,9 @@
       })
     }, null, 2);
   }
+  function mergeImportedSnapshot(snapshot, existing) {
+    return { ...snapshot, raw: app.Core.preserveLabyrinthSlots(snapshot.raw, existing.snapshot.raw) };
+  }
   async function importBackup(character, text, expected = []) {
     if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (typeof text !== "string" || text.length > 5000000) throw Error("备份超过 5 MB，未导入。");
@@ -187,16 +191,17 @@
           const name = item.scenes[0].name;
           if (names.has(name)) throw Error("备份中有重复名称，请先区分名称再导入。");
           names.add(name);
-          const targetKey = normalizeKey(item.scenes[0]);
-          if (existing.some(row => !row.board && row.scenes[0]?.name === item.scenes[0].name && normalizeKey(row.scenes[0]) === targetKey)) {
+          const matches = rows.filter(row => !row.board && row.scenes[0]?.name === name);
+          const replacements = matches.map(row => ({
+            ...row.scenes[0], snapshot: mergeImportedSnapshot(item.scenes[0].snapshot, row.scenes[0])
+          }));
+          if (matches.some((row, index) => normalizeKey(row.scenes[0]) === normalizeKey(replacements[index]))) {
             skipped++; continue;
           }
-          const sameName = rows.filter(row => !row.board && row.scenes[0]?.name === name);
-          if (sameName.length > 1) throw Error("本地有多个同名虚拟配装，请先区分名称再导入。");
-          if (sameName.length) {
-            const before = sameName[0];
-            conflicts.push(before);
-            updates.push({ ...before, checked: Date.now(), scenes: [{ ...before.scenes[0], snapshot: item.scenes[0].snapshot }] });
+          if (matches.length > 1) throw Error("本地有多个同名虚拟配装，请先区分名称再导入。");
+          if (matches.length) {
+            conflicts.push(matches[0]);
+            updates.push({ ...matches[0], checked: Date.now(), scenes: replacements });
             continue;
           }
         }
@@ -237,7 +242,7 @@
       const item = app.Core.item(hash);
       if (item) rebound.wearableMap[location] = `${character}::${location}::${item.itemHrid}::${item.enhancementLevel}`;
     }
-    const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: rebound };
+    const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: app.Core.preserveLabyrinthSlots(rebound, raw) };
     const row = await app.Store.create(ctx, title);
     if (typeof BroadcastChannel === "function") {
       const channel = new BroadcastChannel("mwi-layu-loadout-scenes");

@@ -89,6 +89,27 @@
     if (!object(value) || value.schemaVersion !== 1) throw Error("子方案版本无法识别，请使用兼容版本。");
     return snapshot(value.raw);
   }
+  const LABYRINTH_TAG = "【迷宫】";
+  const isLabyrinthLoadout = raw => raw.actionTypeHrid === "/action_types/combat" && raw.loadoutTag === LABYRINTH_TAG;
+  const inheritsLabyrinthCape = raw => isLabyrinthLoadout(raw) &&
+    (raw.keepCurrentCape === true || !raw.wearableMap["/item_locations/back"]);
+  const labyrinthPersonalSlots = ["trinket", "charm"];
+  // These slots belong to the native loadout, even after the player changes them again.
+  function preserveLabyrinthSlots(target, current) {
+    if (!isLabyrinthLoadout(target) || current.actionTypeHrid !== target.actionTypeHrid) return target;
+    const wearableMap = { ...target.wearableMap };
+    const inheritCape = inheritsLabyrinthCape(target);
+    const slots = inheritCape ? [...labyrinthPersonalSlots, "back"] : labyrinthPersonalSlots;
+    for (const slot of slots) {
+      const location = "/item_locations/" + slot;
+      if (Object.hasOwn(current.wearableMap, location)) wearableMap[location] = current.wearableMap[location];
+      else delete wearableMap[location];
+    }
+    // A copied cape remains optional when the scene is compared or shared again.
+    return { ...target, wearableMap, ...(inheritCape && wearableMap["/item_locations/back"] ? { keepCurrentCape: true } : {}),
+      foodItemHrids: copy(current.foodItemHrids), drinkItemHrids: copy(current.drinkItemHrids),
+      consumableCombatTriggersMap: copy(current.consumableCombatTriggersMap || {}) };
+  }
   function pickSuggestedName(...candidates) {
     for (const value of candidates) {
       if (typeof value !== "string") continue;
@@ -110,6 +131,8 @@
     };
     if (data?.format === "mwi-vue-solo" && data.version === 2 && object(data.player))
       return [{ key: "solo", label: "当前角色", player: data.player,
+        keepCurrentCape: data.keepCurrentCape === true,
+        labyrinth: data.loadoutTag === LABYRINTH_TAG || data.simulationSettings?.mode === "labyrinth",
         suggestedName: pickSuggestedName(data.loadoutName, data.name, data.title, data.meta?.loadoutName) }];
     if (data?.version === 2 && data.format === "mwi-vue-group")
       return modern(data.players, "", "", [data.loadoutName, data.name, data.title, data.meta?.loadoutName]);
@@ -229,7 +252,11 @@
       if (!hrid(id, "items")) throw Error("消耗品槽位数据无法识别，未导入。");
       raw.consumableCombatTriggersMap[id] = Object.hasOwn(player.triggerMap, id) ? copy(player.triggerMap[id]) : [];
     }
-    return validate(raw);
+    delete raw.keepCurrentCape;
+    if (selected.labyrinth && selected.keepCurrentCape) raw.keepCurrentCape = true;
+    if (selected.labyrinth) raw.loadoutTag = LABYRINTH_TAG;
+    else delete raw.loadoutTag;
+    return preserveLabyrinthSlots(validate(raw), current);
   }
   function exportSimulator(source, title, target, props) {
     const raw = validate(source);
@@ -282,7 +309,8 @@
     } else if (target === "mwisim") {
       payload = { schemaVersion: 1, kind: "combat-party-builds", builds: [{ name: name(title),
         players: [player], settings: {}, gameDataVersion: "loadout-assistant", savedAt: Date.now() }] };
-    } else payload = { version: 2, format: "mwi-vue-solo", simulationSettings: {}, player };
+    } else payload = { version: 2, format: "mwi-vue-solo", ...(isLabyrinthLoadout(raw) ? { loadoutTag: LABYRINTH_TAG } : {}),
+      ...(inheritsLabyrinthCape(raw) ? { keepCurrentCape: true } : {}), simulationSettings: {}, player };
     return { text: JSON.stringify(payload, null, 2), warnings };
   }
   function equipment(raw) {
@@ -303,6 +331,7 @@
     if (a.id !== b.id || (a.actionTypeHrid || "") !== (b.actionTypeHrid || ""))
       throw Error("子方案与当前父配装不匹配，请重新选择。");
     const combat = b.actionTypeHrid === "/action_types/combat";
+    const labyrinth = isLabyrinthLoadout(b);
     const ignoreEmpty = Boolean(options?.ignoreHarmlessEmpty);
     const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
     const actionSkill = typeof b.actionTypeHrid === "string" && b.actionTypeHrid.startsWith("/action_types/")
@@ -357,6 +386,8 @@
     };
     const pouchIgnored = ignoreEmpty && !be.pouch && isHarmlessEmptyPouch(ae.pouch);
     for (const key of new Set([...Object.keys(ae), ...Object.keys(be)])) {
+      if (labyrinth && labyrinthPersonalSlots.includes(key)) continue;
+      if (key === "back" && inheritsLabyrinthCape(b)) continue;
       const normalize = v => v ? { itemHrid: v.itemHrid, ...(b.useExactEnhancement ? { enhancementLevel: v.enhancementLevel } : {}) } : null;
       const from = normalize(ae[key]), to = normalize(be[key]);
       if (ignoreEmpty && to === null && from !== null) {
@@ -373,6 +404,7 @@
       add("ability", slot, `技能 ${slot}`, from, to);
       add("ability_trigger", slot, `技能 ${slot} · 触发条件`, from ? a.abilityCombatTriggersMap?.[from] || [] : [], to ? b.abilityCombatTriggersMap?.[to] || [] : []);
     }
+    if (labyrinth) return changes;
     let caps = { food: 3, drink: 3 };
     if (ignoreEmpty && itemDetails) {
       const effectivePouch = be.pouch || (pouchIgnored ? ae.pouch : null);
@@ -393,6 +425,6 @@
     }
     return changes;
   }
-  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, EQUIPMENT });
+  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
   if (typeof module !== "undefined" && module.exports) module.exports = app.Core;
 })(globalThis);

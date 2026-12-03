@@ -91,6 +91,27 @@
     if (!object(value) || value.schemaVersion !== 1) throw Error("子方案版本无法识别，请使用兼容版本。");
     return snapshot(value.raw);
   }
+  const LABYRINTH_TAG = "【迷宫】";
+  const isLabyrinthLoadout = raw => raw.actionTypeHrid === "/action_types/combat" && raw.loadoutTag === LABYRINTH_TAG;
+  const inheritsLabyrinthCape = raw => isLabyrinthLoadout(raw) &&
+    (raw.keepCurrentCape === true || !raw.wearableMap["/item_locations/back"]);
+  const labyrinthPersonalSlots = ["trinket", "charm"];
+  // These slots belong to the native loadout, even after the player changes them again.
+  function preserveLabyrinthSlots(target, current) {
+    if (!isLabyrinthLoadout(target) || current.actionTypeHrid !== target.actionTypeHrid) return target;
+    const wearableMap = { ...target.wearableMap };
+    const inheritCape = inheritsLabyrinthCape(target);
+    const slots = inheritCape ? [...labyrinthPersonalSlots, "back"] : labyrinthPersonalSlots;
+    for (const slot of slots) {
+      const location = "/item_locations/" + slot;
+      if (Object.hasOwn(current.wearableMap, location)) wearableMap[location] = current.wearableMap[location];
+      else delete wearableMap[location];
+    }
+    // A copied cape remains optional when the scene is compared or shared again.
+    return { ...target, wearableMap, ...(inheritCape && wearableMap["/item_locations/back"] ? { keepCurrentCape: true } : {}),
+      foodItemHrids: copy(current.foodItemHrids), drinkItemHrids: copy(current.drinkItemHrids),
+      consumableCombatTriggersMap: copy(current.consumableCombatTriggersMap || {}) };
+  }
   function pickSuggestedName(...candidates) {
     for (const value of candidates) {
       if (typeof value !== "string") continue;
@@ -112,6 +133,8 @@
     };
     if (data?.format === "mwi-vue-solo" && data.version === 2 && object(data.player))
       return [{ key: "solo", label: "当前角色", player: data.player,
+        keepCurrentCape: data.keepCurrentCape === true,
+        labyrinth: data.loadoutTag === LABYRINTH_TAG || data.simulationSettings?.mode === "labyrinth",
         suggestedName: pickSuggestedName(data.loadoutName, data.name, data.title, data.meta?.loadoutName) }];
     if (data?.version === 2 && data.format === "mwi-vue-group")
       return modern(data.players, "", "", [data.loadoutName, data.name, data.title, data.meta?.loadoutName]);
@@ -231,7 +254,11 @@
       if (!hrid(id, "items")) throw Error("消耗品槽位数据无法识别，未导入。");
       raw.consumableCombatTriggersMap[id] = Object.hasOwn(player.triggerMap, id) ? copy(player.triggerMap[id]) : [];
     }
-    return validate(raw);
+    delete raw.keepCurrentCape;
+    if (selected.labyrinth && selected.keepCurrentCape) raw.keepCurrentCape = true;
+    if (selected.labyrinth) raw.loadoutTag = LABYRINTH_TAG;
+    else delete raw.loadoutTag;
+    return preserveLabyrinthSlots(validate(raw), current);
   }
   function exportSimulator(source, title, target, props) {
     const raw = validate(source);
@@ -284,7 +311,8 @@
     } else if (target === "mwisim") {
       payload = { schemaVersion: 1, kind: "combat-party-builds", builds: [{ name: name(title),
         players: [player], settings: {}, gameDataVersion: "loadout-assistant", savedAt: Date.now() }] };
-    } else payload = { version: 2, format: "mwi-vue-solo", simulationSettings: {}, player };
+    } else payload = { version: 2, format: "mwi-vue-solo", ...(isLabyrinthLoadout(raw) ? { loadoutTag: LABYRINTH_TAG } : {}),
+      ...(inheritsLabyrinthCape(raw) ? { keepCurrentCape: true } : {}), simulationSettings: {}, player };
     return { text: JSON.stringify(payload, null, 2), warnings };
   }
   function equipment(raw) {
@@ -305,6 +333,7 @@
     if (a.id !== b.id || (a.actionTypeHrid || "") !== (b.actionTypeHrid || ""))
       throw Error("子方案与当前父配装不匹配，请重新选择。");
     const combat = b.actionTypeHrid === "/action_types/combat";
+    const labyrinth = isLabyrinthLoadout(b);
     const ignoreEmpty = Boolean(options?.ignoreHarmlessEmpty);
     const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
     const actionSkill = typeof b.actionTypeHrid === "string" && b.actionTypeHrid.startsWith("/action_types/")
@@ -359,6 +388,8 @@
     };
     const pouchIgnored = ignoreEmpty && !be.pouch && isHarmlessEmptyPouch(ae.pouch);
     for (const key of new Set([...Object.keys(ae), ...Object.keys(be)])) {
+      if (labyrinth && labyrinthPersonalSlots.includes(key)) continue;
+      if (key === "back" && inheritsLabyrinthCape(b)) continue;
       const normalize = v => v ? { itemHrid: v.itemHrid, ...(b.useExactEnhancement ? { enhancementLevel: v.enhancementLevel } : {}) } : null;
       const from = normalize(ae[key]), to = normalize(be[key]);
       if (ignoreEmpty && to === null && from !== null) {
@@ -375,6 +406,7 @@
       add("ability", slot, `技能 ${slot}`, from, to);
       add("ability_trigger", slot, `技能 ${slot} · 触发条件`, from ? a.abilityCombatTriggersMap?.[from] || [] : [], to ? b.abilityCombatTriggersMap?.[to] || [] : []);
     }
+    if (labyrinth) return changes;
     let caps = { food: 3, drink: 3 };
     if (ignoreEmpty && itemDetails) {
       const effectivePouch = be.pouch || (pouchIgnored ? ae.pouch : null);
@@ -395,7 +427,7 @@
     }
     return changes;
   }
-  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, EQUIPMENT });
+  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
   if (typeof module !== "undefined" && module.exports) module.exports = app.Core;
 })(globalThis);
 
@@ -965,21 +997,40 @@
     }
     return Number.isSafeInteger(character) && character > 0 ? { character } : null;
   }
-  function currentCharacterName(ctx) {
-    const expected = ctx?.props?.characterInfo?.characterID;
-    if (!Number.isSafeInteger(expected) || expected <= 0) return "";
+  function gamePageState(expected) {
+    if (!Number.isSafeInteger(expected) || expected <= 0) return null;
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
     for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
       const state = fiber.stateNode?.state;
       if (state?.characterItemMap && state.character) {
-        if (state.isLoading || state.isFullDisconnected || state.character.id !== expected) return "";
-        return typeof state.character.name === "string" ? state.character.name : "";
+        if (state.isLoading || state.isFullDisconnected || state.character.id !== expected) return null;
+        return state;
       }
     }
-    return "";
+    return null;
   }
-  app.Adapter = Object.freeze({ currentCharacterName, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
+  function currentCharacterName(ctx) {
+    const state = gamePageState(ctx?.props?.characterInfo?.characterID);
+    return typeof state?.character?.name === "string" ? state.character.name : "";
+  }
+  const LABYRINTH_MONSTER_TAILS = [
+    "shadow_archer", "pyre_hunter", "frost_sniper", "siren", "salamander",
+    "dryad", "giant_scorpion", "giant_mantis", "cyclops", "mimic"
+  ];
+  function labyrinthLoadoutBindings(expectedCharacterId) {
+    const state = gamePageState(expectedCharacterId);
+    const setting = state?.characterSetting;
+    const bindings = {};
+    if (!setting || typeof setting !== "object") return bindings;
+    for (const tail of LABYRINTH_MONSTER_TAILS) {
+      const suffix = tail.split("_").map(part => part ? part[0].toUpperCase() + part.slice(1) : "").join("");
+      const id = Number(setting["labyrinthLoadout" + suffix] || 0);
+      if (Number.isSafeInteger(id) && id > 0) bindings["/monsters/" + tail] = id;
+    }
+    return bindings;
+  }
+  app.Adapter = Object.freeze({ currentCharacterName, characterContext, labyrinthLoadoutBindings, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
 })(globalThis);
 
 // ---- scene_store.js ----
@@ -1066,7 +1117,12 @@
       if (!before || before.revision !== expected.revision) throw Error("这个子方案已在其他标签页更新，请重新读取后再操作。");
       const row = revise(before);
       if (action === "rename") { row.name = Core().name(value); unique(rows, row.name, row.id); }
-      else if (action === "snapshot") row.snapshot = Core().snapshot(ctx.raw);
+      else if (action === "snapshot") {
+        const raw = Core().isLabyrinthLoadout(before.snapshot.raw)
+          ? { ...ctx.raw, loadoutTag: before.snapshot.raw.loadoutTag } : ctx.raw;
+        if (Core().inheritsLabyrinthCape(before.snapshot.raw)) raw.keepCurrentCape = true;
+        row.snapshot = Core().snapshot(raw);
+      }
       else if (action === "remove") { row.removedAt = Date.now(); delete row.conflictOf; }
       else if (action === "restore") { unique(rows, row.name, row.id); row.removedAt = null; }
       else throw Error("无法识别的子方案操作。");
@@ -1128,9 +1184,522 @@
       tx.onabort = tx.onerror = () => reject(Error("无法读取子方案数量。"));
     });
   }
-  app.Store = Object.freeze({ counts, subscribe, list: scope => transaction(scope, "readonly", rows => rows), create, mutate, importBackup,
+  async function listByOwner(owner) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("scenes", "readonly"), store = tx.objectStore("scenes");
+      const request = store.getAll();
+      const result = new Map();
+      request.onsuccess = () => {
+        for (const row of request.result) {
+          if (row.owner === owner && !row.removedAt) {
+            if (!result.has(row.parentId)) result.set(row.parentId, []);
+            result.get(row.parentId).push(row);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = tx.onerror = () => reject(Error("无法读取已保存的子方案。"));
+    });
+  }
+  async function importBatch(owner, operations) {
+    if (!Array.isArray(operations) || !operations.length) {
+      return { replaced: 0, created: 0, skipped: 0, touchedScopes: [] };
+    }
+    const prepared = operations.map(op => {
+      const raw = Core().validate(op.raw);
+      const snapshot = Core().validateSnapshot(op.snapshot);
+      const title = Core().name(op.name);
+      if (snapshot.raw.id !== raw.id || (snapshot.raw.actionTypeHrid || "") !== (raw.actionTypeHrid || "")) {
+        throw Error(`配装「${raw.name}」与目标子方案类型不匹配，未导入。`);
+      }
+      return {
+        raw,
+        parentId: raw.id,
+        scope: `${owner}|${raw.id}`,
+        name: title,
+        snapshot,
+        expectedExistingId: op.expectedExistingId || null,
+        expectedExistingRevision: op.expectedExistingRevision || null
+      };
+    });
+    const seenKeys = new Set();
+    for (const op of prepared) {
+      const key = `${op.parentId}\0${op.name}`;
+      if (seenKeys.has(key)) throw Error(`同一配装「${op.raw.name}」下存在重复的子方案名称“${op.name}”，请先取消其中一项。`);
+      seenKeys.add(key);
+    }
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("scenes", "readwrite"), store = tx.objectStore("scenes");
+      const request = store.getAll();
+      let summary, error;
+      request.onsuccess = () => {
+        try {
+          const activeByParent = new Map();
+          for (const row of request.result) {
+            if (row.owner !== owner || row.removedAt) continue;
+            if (!activeByParent.has(row.parentId)) activeByParent.set(row.parentId, []);
+            activeByParent.get(row.parentId).push(row);
+          }
+          let replaced = 0, created = 0, skipped = 0;
+          const touchedScopes = new Set();
+          for (const op of prepared) {
+            const active = activeByParent.get(op.parentId) || [];
+            const matches = active.filter(row => row.name === op.name);
+            if (matches.length > 1) {
+              throw Error(`「${op.raw.name}」下有多个同名子方案“${op.name}”，请先改名后再导入。`);
+            }
+            const before = matches[0] || null;
+            if (before) {
+              if (op.expectedExistingId && (before.id !== op.expectedExistingId || before.revision !== op.expectedExistingRevision)) {
+                throw Error(`「${op.raw.name}」下的子方案“${op.name}”已变化，请重新预览后再导入。`);
+              }
+              if (Core().stable(before.snapshot) === Core().stable(op.snapshot)) {
+                skipped++;
+                continue;
+              }
+              const updated = { ...revise(before), snapshot: op.snapshot };
+              store.put(updated);
+              replaced++;
+              touchedScopes.add(op.scope);
+            } else {
+              if (op.expectedExistingId) {
+                throw Error(`「${op.raw.name}」下待替换的子方案“${op.name}”已变化，请重新预览后再导入。`);
+              }
+              const added = record({ owner, scope: op.scope, raw: op.raw }, op.name, op.snapshot.raw);
+              store.add(added);
+              created++;
+              touchedScopes.add(op.scope);
+            }
+          }
+          summary = { replaced, created, skipped, touchedScopes: [...touchedScopes] };
+        } catch (e) {
+          error = e;
+          tx.abort();
+        }
+      };
+      tx.oncomplete = () => {
+        for (const scope of summary.touchedScopes) notifyLocal(scope);
+        resolve(summary);
+      };
+      tx.onabort = tx.onerror = () => reject(error || Error("一键导入未能保存，原有子方案保持不变；请检查存储空间后重试。"));
+    });
+  }
+  app.Store = Object.freeze({ counts, listByOwner, importBatch, subscribe, list: scope => transaction(scope, "readonly", rows => rows), create, mutate, importBackup,
     exportBackup: (ctx, rows) => JSON.stringify({ format: "mwi-layu-loadout-scenes", schemaVersion: 1, scope: ctx.scope,
       scenes: rows.filter(row => !row.removedAt).map(({ name, snapshot }) => ({ name, snapshot })) }, null, 2) });
+})(globalThis);
+
+// ---- labyrinth_batch.js ----
+(function (root) {
+  "use strict";
+  const app = root.MWILoadoutScenes = root.MWILoadoutScenes || {};
+  const Core = () => app.Core || (typeof require === "function" ? require("./scene_core.js") : null);
+  const LABYRINTH_TAG = "【迷宫】";
+  const MONSTER_HRID_RE = /^\/monsters\/[a-z0-9_]+$/;
+  const MONSTER_META = {
+    "/monsters/shadow_archer": { name: "暗影弓手", aliases: ["暗影弓手", "shadow archer", "shadow_archer"] },
+    "/monsters/pyre_hunter": { name: "火焰猎手", aliases: ["火焰猎手", "火焰弓手", "pyre hunter", "pyre_hunter"] },
+    "/monsters/frost_sniper": { name: "霜冻狙击手", aliases: ["霜冻狙击手", "frost sniper", "frost_sniper"] },
+    "/monsters/siren": { name: "海妖", aliases: ["海妖", "siren"] },
+    "/monsters/salamander": { name: "火蜥蜴", aliases: ["火蜥蜴", "salamander"] },
+    "/monsters/dryad": { name: "树精", aliases: ["树精", "dryad"] },
+    "/monsters/giant_scorpion": { name: "巨蝎", aliases: ["巨蝎", "giant scorpion", "giant_scorpion"] },
+    "/monsters/giant_mantis": { name: "巨螳螂", aliases: ["巨螳螂", "giant mantis", "giant_mantis"] },
+    "/monsters/cyclops": { name: "独眼巨人", aliases: ["独眼巨人", "cyclops"] },
+    "/monsters/mimic": { name: "宝箱怪", aliases: ["宝箱怪", "mimic"] }
+  };
+
+  function monsterLabel(hrid, fallback = "") {
+    if (fallback && typeof fallback === "string" && fallback.trim()) return fallback.trim();
+    return MONSTER_META[hrid]?.name || (typeof hrid === "string" ? hrid.split("/").pop() : "") || "";
+  }
+
+  function cleanMonsters(list) {
+    const out = [], seen = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+      const m = typeof item === "string" ? item.trim() : "";
+      if (!MONSTER_HRID_RE.test(m) || seen.has(m)) continue;
+      seen.add(m);
+      out.push(m);
+    }
+    return out;
+  }
+
+  function cleanPositiveIds(list) {
+    const out = [], seen = new Set();
+    for (const val of Array.isArray(list) ? list : []) {
+      const n = Number(val);
+      if (!Number.isSafeInteger(n) || n <= 0 || seen.has(n)) continue;
+      seen.add(n);
+      out.push(n);
+    }
+    return out;
+  }
+
+  function cleanNames(list) {
+    const out = [], seen = new Set();
+    for (const val of Array.isArray(list) ? list : []) {
+      const s = typeof val === "string" ? val.trim() : "";
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s.slice(0, 60));
+    }
+    return out;
+  }
+
+  function normalizeEntryPayload(rawPayload, name) {
+    if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+      throw Error(`方案“${name}”缺少有效配装内容。`);
+    }
+    const payload = {
+      ...rawPayload,
+      format: "mwi-vue-solo",
+      version: 2,
+      loadoutTag: LABYRINTH_TAG,
+      loadoutName: name
+    };
+    const payloadText = JSON.stringify(payload);
+    const choices = Core().importChoices(payloadText);
+    if (choices.length !== 1) throw Error(`方案“${name}”配装内容无法识别。`);
+    return payloadText;
+  }
+
+  function parseBundle(text) {
+    if (typeof text !== "string" || !text.trim()) throw Error("剪贴板或文件内容为空。");
+    if (text.length > 5000000) throw Error("导入内容超过 5 MB，未读取。");
+    let data;
+    try { data = JSON.parse(text); } catch (_) { throw Error("不是有效的 JSON 配装数据。"); }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw Error("无法识别的配装内容。");
+    }
+    if (data.format === "mwi-layu-loadout-scenes") {
+      throw Error("这是单个配装的子方案备份，请在该配装的「子方案 → ⋯ → 导入备份」中导入。");
+    }
+    if (data.format === "mwi-virtual-loadouts-backup" || data.format === "mwi-virtual-loadout") {
+      throw Error("这是虚拟配装格式，请先在规划网站迷宫配装重新点「一键导出」，或在底部「虚拟配装」中导入。");
+    }
+
+    if (data.format === "mwi-labyrinth-subplans" && data.version === 1) {
+      if (!Array.isArray(data.entries) || !data.entries.length || data.entries.length > 100) {
+        throw Error("迷宫子方案包需要包含 1–100 套有效方案。");
+      }
+      return data.entries.map((entry, idx) => {
+        if (!entry || typeof entry !== "object") throw Error(`第 ${idx + 1} 套方案结构无效。`);
+        const rawPayload = entry.payload;
+        const monsters = cleanMonsters(entry.monsters?.length ? entry.monsters : [rawPayload?.simulationSettings?.labyrinthHrid]);
+        const fallbackNames = monsters.map(hrid => monsterLabel(hrid));
+        const monsterNames = cleanNames(entry.monsterNames?.length ? entry.monsterNames : fallbackNames);
+        const rawName = [entry.name, rawPayload?.loadoutName, monsterNames.length ? `迷宫·${monsterNames.join("/")}` : ""]
+          .find(v => typeof v === "string" && v.trim());
+        const name = Core().name(rawName);
+        const payloadText = normalizeEntryPayload(rawPayload, name);
+        return {
+          entryKey: `entry-${idx}`,
+          name,
+          monsters,
+          monsterNames: monsterNames.length ? monsterNames : fallbackNames,
+          sourceLoadoutIds: cleanPositiveIds(entry.sourceLoadoutIds),
+          sourceLoadoutNames: cleanNames(entry.sourceLoadoutNames),
+          payloadText
+        };
+      });
+    }
+
+    // Also accept single-set Labyrinth `mwi-vue-solo` v2 directly for convenience.
+    if (data.format === "mwi-vue-solo" && data.version === 2 && data.player &&
+        (data.loadoutTag === LABYRINTH_TAG || data.simulationSettings?.mode === "labyrinth")) {
+      const monsters = cleanMonsters([data.simulationSettings?.labyrinthHrid]);
+      const monsterNames = monsters.map(hrid => monsterLabel(hrid));
+      const rawName = [data.loadoutName, data.name, monsterNames.length ? `迷宫·${monsterNames.join("/")}` : "迷宫配装"]
+        .find(v => typeof v === "string" && v.trim());
+      const name = Core().name(rawName);
+      const payloadText = normalizeEntryPayload(data, name);
+      return [{
+        entryKey: "entry-0",
+        name,
+        monsters,
+        monsterNames,
+        sourceLoadoutIds: [],
+        sourceLoadoutNames: [],
+        payloadText
+      }];
+    }
+
+    throw Error("未识别到迷宫一键导入包，请在规划网站迷宫配装点击「一键导出」后重试。");
+  }
+
+  function findByMonsterName(monsters, combatLoadouts) {
+    if (!monsters.length) return [];
+    const hits = new Set();
+    for (const hrid of monsters) {
+      const aliases = (MONSTER_META[hrid]?.aliases || [monsterLabel(hrid)]).map(a => a.toLowerCase());
+      const matched = combatLoadouts.filter(lo => {
+        const lower = String(lo.name || "").toLowerCase();
+        return aliases.some(alias => alias && lower.includes(alias));
+      });
+      if (matched.length === 1) hits.add(matched[0].id);
+    }
+    return [...hits];
+  }
+
+  function findByExistingSubplanName(name, combatLoadouts, scenesByParent) {
+    const hits = [];
+    for (const lo of combatLoadouts) {
+      const rows = scenesByParent?.get?.(lo.id) || [];
+      if (rows.some(row => !row.removedAt && row.name === name)) hits.push(lo.id);
+    }
+    return hits.length === 1 ? hits : [];
+  }
+
+  function evaluateItem(item, targetLoadoutId, { characterId, combatLoadoutById, scenesByParent }) {
+    const id = Number(targetLoadoutId);
+    const nativeRaw = Number.isSafeInteger(id) && id > 0 ? combatLoadoutById.get(id) || null : null;
+    if (!nativeRaw) {
+      return {
+        targetLoadoutId: null,
+        targetLoadoutName: "",
+        status: "unmatched",
+        statusText: "待选配装",
+        defaultChecked: false,
+        existing: null,
+        snapshot: null,
+        diffCount: 0,
+        error: ""
+      };
+    }
+    let snapshot;
+    try {
+      const targetRaw = Core().importSolo(item.payloadText, nativeRaw, characterId);
+      snapshot = Core().snapshot(targetRaw);
+    } catch (error) {
+      return {
+        targetLoadoutId: nativeRaw.id,
+        targetLoadoutName: nativeRaw.name,
+        status: "error",
+        statusText: "数据无效",
+        defaultChecked: false,
+        existing: null,
+        snapshot: null,
+        diffCount: 0,
+        error: error.message
+      };
+    }
+
+    const active = (scenesByParent?.get?.(nativeRaw.id) || []).filter(row => !row.removedAt);
+    const matches = active.filter(row => row.name === item.name);
+    if (matches.length > 1) {
+      return {
+        targetLoadoutId: nativeRaw.id,
+        targetLoadoutName: nativeRaw.name,
+        status: "duplicate",
+        statusText: "本地重名",
+        defaultChecked: false,
+        existing: null,
+        snapshot,
+        diffCount: 0,
+        error: `「${nativeRaw.name}」下存在多个同名子方案“${item.name}”`
+      };
+    }
+    if (matches.length === 1) {
+      const existing = matches[0];
+      let diffCount = 0;
+      let identical = Core().stable(existing.snapshot) === Core().stable(snapshot);
+      if (!identical) {
+        try {
+          const changes = Core().diff(existing.snapshot.raw, snapshot);
+          diffCount = changes.length;
+          if (diffCount === 0 && Core().isLabyrinthLoadout(existing.snapshot.raw)) identical = true;
+        } catch (_) {
+          diffCount = 1;
+        }
+      }
+      if (identical) {
+        return {
+          targetLoadoutId: nativeRaw.id,
+          targetLoadoutName: nativeRaw.name,
+          status: "unchanged",
+          statusText: "已一致",
+          defaultChecked: false,
+          existing,
+          snapshot,
+          diffCount: 0,
+          error: ""
+        };
+      }
+      return {
+        targetLoadoutId: nativeRaw.id,
+        targetLoadoutName: nativeRaw.name,
+        status: "replace",
+        statusText: diffCount > 0 ? `将替换 (${diffCount}项)` : "将替换",
+        defaultChecked: true,
+        existing,
+        snapshot,
+        diffCount,
+        error: ""
+      };
+    }
+    return {
+      targetLoadoutId: nativeRaw.id,
+      targetLoadoutName: nativeRaw.name,
+      status: "create",
+      statusText: "将新建",
+      defaultChecked: true,
+      existing: null,
+      snapshot,
+      diffCount: 0,
+      error: ""
+    };
+  }
+
+  function planMatches({ entries, characterId, combatLoadouts, bindings = {}, scenesByParent = new Map() }) {
+    const combatList = (Array.isArray(combatLoadouts) ? combatLoadouts : [])
+      .filter(lo => lo && lo.actionTypeHrid === "/action_types/combat" && Number.isSafeInteger(lo.id) && lo.id > 0);
+    const combatLoadoutById = new Map(combatList.map(lo => [lo.id, lo]));
+    const items = [];
+    let rowSeq = 0;
+
+    for (const entry of entries || []) {
+      // 1. Live game labyrinth monster -> native loadout bindings (expand if monsters span multiple loadouts)
+      const byLoadout = new Map();
+      for (const hrid of entry.monsters || []) {
+        const lid = Number(bindings?.[hrid] || 0);
+        if (!combatLoadoutById.has(lid)) continue;
+        if (!byLoadout.has(lid)) byLoadout.set(lid, []);
+        byLoadout.get(lid).push(hrid);
+      }
+
+      let targets = [];
+      if (byLoadout.size > 0) {
+        for (const [lid, matchedMonsters] of byLoadout) {
+          targets.push({
+            targetLoadoutId: lid,
+            matchedMonsters,
+            matchedMonsterNames: matchedMonsters.map(h => monsterLabel(h)),
+            matchReason: "binding"
+          });
+        }
+      } else {
+        // 2. Fallback: snapshot sourceLoadoutIds -> unique existing same-name subplan -> unique loadout name containing monster
+        const fromSourceIds = (entry.sourceLoadoutIds || []).filter(lid => combatLoadoutById.has(lid));
+        const fallbackIds = fromSourceIds.length
+          ? fromSourceIds
+          : findByExistingSubplanName(entry.name, combatList, scenesByParent);
+        const finalIds = fallbackIds.length ? fallbackIds : findByMonsterName(entry.monsters || [], combatList);
+        if (finalIds.length) {
+          for (const lid of finalIds) {
+            targets.push({
+              targetLoadoutId: lid,
+              matchedMonsters: entry.monsters || [],
+              matchedMonsterNames: entry.monsterNames || [],
+              matchReason: fromSourceIds.length ? "snapshot" : fallbackIds.length ? "subplan" : "name"
+            });
+          }
+        } else {
+          targets.push({
+            targetLoadoutId: null,
+            matchedMonsters: entry.monsters || [],
+            matchedMonsterNames: entry.monsterNames || [],
+            matchReason: "none"
+          });
+        }
+      }
+
+      for (const target of targets) {
+        const base = {
+          id: `batch-row-${++rowSeq}`,
+          entryKey: entry.entryKey,
+          name: entry.name,
+          monsters: entry.monsters || [],
+          monsterNames: target.matchedMonsterNames?.length ? target.matchedMonsterNames : (entry.monsterNames || []),
+          payloadText: entry.payloadText,
+          matchReason: target.matchReason
+        };
+        const evalResult = evaluateItem(base, target.targetLoadoutId, {
+          characterId,
+          combatLoadoutById,
+          scenesByParent
+        });
+        items.push({
+          ...base,
+          ...evalResult,
+          checked: evalResult.defaultChecked
+        });
+      }
+    }
+
+    // Prevent two rows from overwriting the exact same (targetLoadoutId, name) in one batch.
+    const claimed = new Set();
+    for (const item of items) {
+      if (!item.checked || !item.targetLoadoutId) continue;
+      const key = `${item.targetLoadoutId}\0${item.name}`;
+      if (claimed.has(key)) item.checked = false;
+      else claimed.add(key);
+    }
+
+    return items;
+  }
+
+  function findCheckedConflicts(items) {
+    const counts = new Map();
+    for (const item of items || []) {
+      if (!item.checked || !item.targetLoadoutId) continue;
+      const key = `${item.targetLoadoutId}\0${item.name}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const conflicted = new Set();
+    for (const [key, count] of counts) {
+      if (count > 1) conflicted.add(key);
+    }
+    return conflicted;
+  }
+
+  async function applyPlan({ owner, characterId, items, combatLoadoutById }) {
+    if (app.Adapter?.characterContext && app.Adapter.characterContext()?.character !== characterId) {
+      throw Error("当前角色已变化，请重新打开配装页后再导入。");
+    }
+    const selected = (items || []).filter(item => item.checked);
+    if (!selected.length) throw Error("请至少勾选 1 项要导入的子方案。");
+    const conflicts = findCheckedConflicts(selected);
+    if (conflicts.size > 0) {
+      throw Error("有多个已勾选项指向同一配装的同名子方案，请先改选配装或取消重复勾选。");
+    }
+    const operations = selected.map(item => {
+      const nativeRaw = combatLoadoutById.get(Number(item.targetLoadoutId));
+      if (!nativeRaw || nativeRaw.actionTypeHrid !== "/action_types/combat") {
+        throw Error(`方案“${item.name}”尚未选择有效的目标战斗配装。`);
+      }
+      const targetRaw = Core().importSolo(item.payloadText, nativeRaw, characterId);
+      const snapshot = Core().snapshot(targetRaw);
+      return {
+        raw: nativeRaw,
+        name: item.name,
+        snapshot,
+        expectedExistingId: item.existing?.id || null,
+        expectedExistingRevision: item.existing?.revision || null
+      };
+    });
+    const result = await app.Store.importBatch(owner, operations);
+    if (typeof BroadcastChannel === "function" && result.touchedScopes?.length) {
+      try {
+        const ch = new BroadcastChannel("mwi-layu-loadout-scenes");
+        for (const scope of result.touchedScopes) ch.postMessage({ scope });
+        ch.close();
+      } catch (_) { /* BroadcastChannel is optional. */ }
+    }
+    return result;
+  }
+
+  app.LabyrinthBatch = Object.freeze({
+    MONSTER_META,
+    parseBundle,
+    evaluateItem,
+    planMatches,
+    findCheckedConflicts,
+    applyPlan
+  });
+  if (typeof module !== "undefined" && module.exports) module.exports = app.LabyrinthBatch;
 })(globalThis);
 
 // ---- action_memory.js ----
@@ -1352,7 +1921,7 @@
   }
   const owner = character => location.origin + "|" + character;
   const list = character => transaction(owner(character), "readonly", rows => rows);
-  function save(character, title, snapshot, expected) {
+  function save(character, title, snapshot, expected, { fromShare = false } = {}) {
     const validated = app.Core.validateSnapshot(snapshot), scope = owner(character);
     const row = { key: scope + "|" + crypto.randomUUID(), token: crypto.randomUUID(), owner: scope,
       board: null, scenes: [{ id: crypto.randomUUID(), name: app.Core.name(title), snapshot: validated }],
@@ -1367,7 +1936,8 @@
           if (!expected || expected.key !== before.key || expected.token !== before.token ||
               app.Core.stable(expected.scenes) !== app.Core.stable(before.scenes))
             throw Object.assign(Error(`再次点击将覆盖“${row.scenes[0].name}”。`), { code: "NAME_EXISTS", existing: before });
-          const updated = { ...before, checked: Date.now(), scenes: [{ ...before.scenes[0], snapshot: validated }] };
+          const saved = fromShare ? mergeImportedSnapshot(validated, before.scenes[0]) : validated;
+          const updated = { ...before, checked: Date.now(), scenes: [{ ...before.scenes[0], snapshot: saved }] };
           store.put(updated); return updated;
         }
         if (expected) throw Error("待覆盖的虚拟配装已变化，请重新保存。");
@@ -1431,6 +2001,9 @@
       })
     }, null, 2);
   }
+  function mergeImportedSnapshot(snapshot, existing) {
+    return { ...snapshot, raw: app.Core.preserveLabyrinthSlots(snapshot.raw, existing.snapshot.raw) };
+  }
   async function importBackup(character, text, expected = []) {
     if (app.Adapter.characterContext()?.character !== character) throw Error("角色已变化，请重新打开配装总览。");
     if (typeof text !== "string" || text.length > 5000000) throw Error("备份超过 5 MB，未导入。");
@@ -1482,16 +2055,17 @@
           const name = item.scenes[0].name;
           if (names.has(name)) throw Error("备份中有重复名称，请先区分名称再导入。");
           names.add(name);
-          const targetKey = normalizeKey(item.scenes[0]);
-          if (existing.some(row => !row.board && row.scenes[0]?.name === item.scenes[0].name && normalizeKey(row.scenes[0]) === targetKey)) {
+          const matches = rows.filter(row => !row.board && row.scenes[0]?.name === name);
+          const replacements = matches.map(row => ({
+            ...row.scenes[0], snapshot: mergeImportedSnapshot(item.scenes[0].snapshot, row.scenes[0])
+          }));
+          if (matches.some((row, index) => normalizeKey(row.scenes[0]) === normalizeKey(replacements[index]))) {
             skipped++; continue;
           }
-          const sameName = rows.filter(row => !row.board && row.scenes[0]?.name === name);
-          if (sameName.length > 1) throw Error("本地有多个同名虚拟配装，请先区分名称再导入。");
-          if (sameName.length) {
-            const before = sameName[0];
-            conflicts.push(before);
-            updates.push({ ...before, checked: Date.now(), scenes: [{ ...before.scenes[0], snapshot: item.scenes[0].snapshot }] });
+          if (matches.length > 1) throw Error("本地有多个同名虚拟配装，请先区分名称再导入。");
+          if (matches.length) {
+            conflicts.push(matches[0]);
+            updates.push({ ...matches[0], checked: Date.now(), scenes: replacements });
             continue;
           }
         }
@@ -1532,7 +2106,7 @@
       const item = app.Core.item(hash);
       if (item) rebound.wearableMap[location] = `${character}::${location}::${item.itemHrid}::${item.enhancementLevel}`;
     }
-    const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: rebound };
+    const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: app.Core.preserveLabyrinthSlots(rebound, raw) };
     const row = await app.Store.create(ctx, title);
     if (typeof BroadcastChannel === "function") {
       const channel = new BroadcastChannel("mwi-layu-loadout-scenes");
@@ -1704,6 +2278,8 @@
     const source = Core.validateSnapshot(snapshot).raw, raw = empty().raw;
     raw.name = Core.name(title); raw.actionTypeHrid = source.actionTypeHrid || "";
     raw.useExactEnhancement = source.useExactEnhancement;
+    if (Core.isLabyrinthLoadout(source)) raw.loadoutTag = source.loadoutTag;
+    if (source.keepCurrentCape === true && Core.isLabyrinthLoadout(source)) raw.keepCurrentCape = true;
     for (const [loc, hash] of Object.entries(source.wearableMap)) {
       const slot = loc.split("/").pop();
       const targetSlot = slot === "two_hand" ? "main_hand" : slot;
@@ -1742,6 +2318,7 @@
     const detail = data.items[hrid], type = detail?.equipmentDetail?.type?.split("/").pop();
     if (type !== slot && !(slot === "main_hand" && type === "two_hand")) throw Error("这件装备不适合当前槽位。");
     const n = enhanceable(detail) ? level(enhancement, data.maxLevel) : 0;
+    if (slot === "back") delete raw.keepCurrentCape;
     raw.wearableMap[location(slot)] = `0::${location(slot)}::${hrid}::${n}`;
     if (type === "two_hand") raw.wearableMap[location("off_hand")] = null;
     if (slot === "off_hand") {
@@ -2565,6 +3142,7 @@
                   btn("应用", () => this.change(next => {
                     const n = level(batch, data.maxLevel);
                     for (const [key, hash] of Object.entries(next.wearableMap)) {
+                      if (key === location("back") && Core.inheritsLabyrinthCape(next)) continue;
                       const item = Core.item(hash);
                       if (item && enhanceable(data.items[item.itemHrid])) equip(next, key.split("/").pop(), item.itemHrid, n, data);
                     }
@@ -2991,7 +3569,7 @@
             }
           } else {
             const scene = app.VirtualDraft.parse(text);
-            await app.Virtual.save(this.props.owner, scene.name, scene.snapshot, expected);
+            await app.Virtual.save(this.props.owner, scene.name, scene.snapshot, expected, { fromShare: true });
             await this.reload();
             if (this.alive) this.setState({ importOpen: false, importText: "", importOverwrite: null, notice: "", noticeError: false });
           }
@@ -3127,7 +3705,7 @@
 (function (root) {
   "use strict";
   const app = root.MWILoadoutScenes;
-  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
+  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-lab-import-panel,\n.mwi-lab-import-toast,\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n\n/* One-Click Labyrinth Batch Import Panel */\n.mwi-lab-import-panel {\n  margin-block: 0 .75rem;\n  padding: .65rem .75rem;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 9px;\n  background: var(--mwi-drawer);\n  color: var(--mwi-text);\n  text-align: start;\n}\n.mwi-lab-import-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .5rem;\n  margin-block-end: .5rem;\n}\n.mwi-lab-import-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-lab-import-head-actions {\n  display: flex;\n  align-items: center;\n  gap: .25rem;\n}\n.mwi-lab-import-hint {\n  margin: 0 0 .45rem;\n  font-size: .8rem;\n  color: var(--mwi-text-muted);\n}\n.mwi-lab-import-input-box {\n  display: grid;\n  gap: .45rem;\n}\n.mwi-lab-import-textarea {\n  width: 100%;\n  box-sizing: border-box;\n  min-height: 4.5rem;\n  padding: .45rem .55rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .8rem;\n  resize: vertical;\n}\n.mwi-lab-import-textarea:focus {\n  outline: 2px solid #9ecfff;\n  outline-offset: 1px;\n}\n.mwi-lab-import-actions,\n.mwi-lab-import-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-lab-import-actions-right {\n  display: flex;\n  align-items: center;\n  gap: .35rem;\n  margin-inline-start: auto;\n}\n.mwi-lab-import-file-btn {\n  cursor: pointer;\n}\n.mwi-lab-import-list {\n  list-style: none;\n  margin: 0 0 .55rem;\n  padding: 0;\n  display: grid;\n  gap: .3rem;\n  max-height: 20rem;\n  overflow-y: auto;\n}\n.mwi-lab-import-row {\n  display: grid;\n  grid-template-columns: auto minmax(7.5rem, 1fr) minmax(8.5rem, 13rem) auto;\n  align-items: center;\n  gap: .45rem;\n  padding: .35rem .45rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line-soft);\n  border-radius: 7px;\n  font-size: .82rem;\n}\n.mwi-lab-import-row.is-unchecked {\n  opacity: .62;\n}\n.mwi-lab-import-check {\n  width: 15px;\n  height: 15px;\n  margin: 0;\n  accent-color: var(--mwi-accent);\n  cursor: pointer;\n}\n.mwi-lab-import-name-col {\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: .08rem;\n}\n.mwi-lab-import-name {\n  font-weight: 500;\n  color: var(--mwi-text);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.mwi-lab-import-monsters {\n  font-size: .74rem;\n  color: var(--mwi-text-muted);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.mwi-lab-import-select {\n  width: 100%;\n  min-width: 0;\n  min-height: 1.75rem;\n  padding: .16rem .4rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .8rem;\n}\n.mwi-lab-import-select:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 1px;\n}\n.mwi-lab-import-status {\n  padding: .12rem .45rem;\n  border-radius: 999px;\n  font-size: .74rem;\n  font-weight: 600;\n  white-space: nowrap;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-lab-import-status.is-replace {\n  background: rgba(76, 99, 196, 0.24);\n  color: #b7c7ff;\n  border: 1px solid rgba(132, 154, 248, 0.42);\n}\n.mwi-lab-import-status.is-create {\n  background: rgba(106, 216, 154, 0.16);\n  color: var(--mwi-ok);\n  border: 1px solid rgba(106, 216, 154, 0.36);\n}\n.mwi-lab-import-status.is-unchanged {\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  border: 1px solid var(--mwi-line);\n}\n.mwi-lab-import-status.is-warn {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n  border: 1px solid var(--mwi-warn-line);\n}\n.mwi-lab-import-status.is-danger {\n  background: var(--mwi-danger-bg);\n  color: var(--mwi-danger);\n  border: 1px solid var(--mwi-danger-line);\n}\n.mwi-lab-import-summary {\n  font-size: .8rem;\n  color: var(--mwi-text-muted);\n}\n.mwi-lab-import-summary.is-danger {\n  color: var(--mwi-danger);\n}\n.mwi-lab-import-error {\n  margin: .45rem 0 0;\n  padding: .38rem .55rem;\n  border-radius: 6px;\n  background: var(--mwi-danger-bg);\n  border: 1px solid var(--mwi-danger-line);\n  color: var(--mwi-danger);\n  font-size: .8rem;\n}\n.mwi-lab-import-toast {\n  margin: 0 0 .65rem;\n  padding: .42rem .65rem;\n  border-radius: 7px;\n  background: rgba(106, 216, 154, 0.12);\n  border: 1px solid rgba(106, 216, 154, 0.35);\n  color: var(--mwi-ok);\n  font-size: .82rem;\n  text-align: start;\n}\n@media (max-width: 640px) {\n  .mwi-lab-import-row {\n    grid-template-columns: auto 1fr auto;\n  }\n  .mwi-lab-import-select {\n    grid-column: 2 / 4;\n  }\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
   const marker = "data-mwi-loadout-overview";
   const collapseKey = owner => `mwi-layu:loadout-overview:collapsed:v1:${owner}`;
   const installed = new WeakMap();
@@ -3457,6 +4035,309 @@
     };
   }
 
+  function makeBatchImportPanel(React) {
+    const h = React.createElement;
+    return class LabyrinthBatchPanel extends React.Component {
+      state = {
+        mode: "loading", // loading | input | preview
+        inputText: "",
+        hint: "",
+        error: "",
+        busy: false,
+        items: [],
+        scenesByParent: new Map()
+      };
+      componentDidMount() {
+        this.alive = true;
+        this.startAutoRead();
+      }
+      componentWillUnmount() {
+        this.alive = false;
+      }
+      componentDidUpdate(prev) {
+        if (prev.owner !== this.props.owner) {
+          this.props.onClose?.();
+          return;
+        }
+        if (prev.openToken !== this.props.openToken) {
+          this.startAutoRead();
+        }
+      }
+      combatLoadouts() {
+        return Object.values(this.props.nativeProps?.characterLoadoutDict || {})
+          .filter(lo => lo && lo.actionTypeHrid === "/action_types/combat" && Number.isSafeInteger(lo.id) && lo.id > 0);
+      }
+      ownerKey() {
+        return `${root.location?.origin || ""}|${this.props.owner}`;
+      }
+      async startAutoRead() {
+        const combat = this.combatLoadouts();
+        if (!combat.length) {
+          this.setState({ mode: "input", items: [], inputText: "", hint: "", error: "当前角色没有战斗原生配装，请先新建至少一套战斗配装。" });
+          return;
+        }
+        this.setState({ mode: "loading", error: "", hint: "", items: [], inputText: "" });
+        let clipText = "";
+        let clipReason = "";
+        if (typeof navigator?.clipboard?.readText === "function") {
+          try {
+            clipText = await navigator.clipboard.readText();
+            if (!clipText || !clipText.trim()) clipReason = "剪贴板为空，请粘贴导出内容或选择 .json 文件。";
+          } catch (_) {
+            clipReason = "未能自动读取剪贴板，请直接粘贴导出内容或选择 .json 文件。";
+          }
+        } else {
+          clipReason = "当前环境不支持自动读取剪贴板，请粘贴导出内容或选择 .json 文件。";
+        }
+        if (!this.alive) return;
+        if (clipText && clipText.trim()) {
+          const ok = await this.parseAndPreview(clipText, { silentFallback: true });
+          if (ok || !this.alive) return;
+          this.setState({
+            mode: "input",
+            inputText: "",
+            hint: "剪贴板中不是迷宫一键导入包，请粘贴内容或选择 .json 文件。",
+            error: ""
+          });
+          return;
+        }
+        this.setState({ mode: "input", inputText: "", hint: clipReason, error: "" });
+      }
+      async parseAndPreview(text, { silentFallback = false } = {}) {
+        const Batch = app.LabyrinthBatch;
+        if (!Batch) {
+          if (!silentFallback) this.setState({ error: "一键导入模块未就绪，请刷新游戏。" });
+          return false;
+        }
+        let entries;
+        try {
+          entries = Batch.parseBundle(text);
+        } catch (error) {
+          if (!silentFallback) this.setState({ error: error.message });
+          return false;
+        }
+        try {
+          const scenesByParent = await app.Store.listByOwner(this.ownerKey());
+          if (!this.alive) return false;
+          const bindings = app.Adapter.labyrinthLoadoutBindings?.(this.props.owner) || {};
+          const items = Batch.planMatches({
+            entries,
+            characterId: this.props.owner,
+            combatLoadouts: this.combatLoadouts(),
+            bindings,
+            scenesByParent
+          });
+          this.setState({ mode: "preview", items, scenesByParent, error: "", hint: "" });
+          return true;
+        } catch (error) {
+          if (!this.alive) return false;
+          this.setState({ mode: "input", error: error.message || "读取现有子方案失败。" });
+          return false;
+        }
+      }
+      handleTargetChange = (rowId, nextIdRaw) => {
+        const nextId = nextIdRaw ? Number(nextIdRaw) : null;
+        const combatLoadoutById = new Map(this.combatLoadouts().map(lo => [lo.id, lo]));
+        this.setState(prev => ({
+          error: "",
+          items: prev.items.map(item => {
+            if (item.id !== rowId) return item;
+            const evaluated = app.LabyrinthBatch.evaluateItem(item, nextId, {
+              characterId: this.props.owner,
+              combatLoadoutById,
+              scenesByParent: prev.scenesByParent
+            });
+            return { ...item, ...evaluated, checked: evaluated.defaultChecked };
+          })
+        }));
+      };
+      handleToggle = (rowId, checked) => {
+        this.setState(prev => ({
+          error: "",
+          items: prev.items.map(item => (item.id === rowId ? { ...item, checked } : item))
+        }));
+      };
+      handleFileChange = async event => {
+        const input = event.target;
+        const file = input.files?.[0];
+        input.value = "";
+        if (!file) return;
+        if (file.size > 5000000) {
+          this.setState({ error: "文件超过 5 MB，未读取。" });
+          return;
+        }
+        try {
+          const text = await file.text();
+          if (!this.alive) return;
+          this.setState({ inputText: text, error: "" });
+          await this.parseAndPreview(text);
+        } catch (_) {
+          if (this.alive) this.setState({ error: "无法读取所选文件，请重试。" });
+        }
+      };
+      handleCommit = async () => {
+        if (this.state.busy) return;
+        this.setState({ busy: true, error: "" });
+        try {
+          const combatLoadoutById = new Map(this.combatLoadouts().map(lo => [lo.id, lo]));
+          const result = await app.LabyrinthBatch.applyPlan({
+            owner: this.ownerKey(),
+            characterId: this.props.owner,
+            items: this.state.items,
+            combatLoadoutById
+          });
+          if (!this.alive) return;
+          this.props.onImported?.(result);
+        } catch (error) {
+          if (this.alive) this.setState({ error: error.message || "一键导入失败，请重试。" });
+        } finally {
+          if (this.alive) this.setState({ busy: false });
+        }
+      };
+      render() {
+        const { mode, inputText, hint, error, busy, items } = this.state;
+        const combat = this.combatLoadouts();
+        const conflicts = mode === "preview" ? app.LabyrinthBatch.findCheckedConflicts(items) : new Set();
+        const checkedItems = items.filter(item => item.checked);
+        const replaceCount = checkedItems.filter(item => item.status === "replace").length;
+        const createCount = checkedItems.filter(item => item.status === "create").length;
+        const unchangedCount = items.filter(item => item.status === "unchanged").length;
+
+        const summaryParts = [];
+        if (replaceCount) summaryParts.push(`将替换 ${replaceCount} 项`);
+        if (createCount) summaryParts.push(`将新建 ${createCount} 项`);
+        if (unchangedCount) summaryParts.push(`已一致 ${unchangedCount} 项`);
+        const summaryText = conflicts.size
+          ? "存在多个勾选项指向同一配装的同名子方案，请调整后再导入。"
+          : summaryParts.length ? summaryParts.join(" · ") : "未勾选要导入的子方案";
+
+        return h("section", {
+          className: "mwi-lab-import-panel",
+          "data-mwi-lab-batch-panel": "",
+          "aria-label": "迷宫子方案一键导入"
+        },
+          h("div", { className: "mwi-lab-import-head" },
+            h("strong", { className: "mwi-lab-import-title" }, "一键导入迷宫子方案"),
+            h("div", { className: "mwi-lab-import-head-actions" },
+              mode === "preview" && h("button", {
+                type: "button",
+                className: "mwi-overview-button mwi-overview-ghost-btn",
+                disabled: busy,
+                onClick: () => this.setState({ mode: "input", error: "", hint: "可粘贴新的导出内容或选择 .json 文件。" })
+              }, "重选来源"),
+              h("button", {
+                type: "button",
+                className: "mwi-overview-button mwi-overview-icon-btn mwi-overview-ghost-btn",
+                "aria-label": "关闭一键导入",
+                title: "关闭",
+                disabled: busy,
+                onClick: () => this.props.onClose?.()
+              }, "×"))),
+
+          mode === "loading" && h("p", { className: "mwi-lab-import-hint", role: "status" }, "正在读取剪贴板…"),
+
+          mode === "input" && h("div", { className: "mwi-lab-import-input-box" },
+            hint && h("p", { className: "mwi-lab-import-hint" }, hint),
+            h("textarea", {
+              className: "mwi-lab-import-textarea",
+              rows: 3,
+              spellCheck: false,
+              placeholder: "粘贴规划网站迷宫「一键导出」的内容，或点下方选择 .json 文件",
+              value: inputText,
+              disabled: busy,
+              onChange: e => this.setState({ inputText: e.target.value, error: "" })
+            }),
+            h("div", { className: "mwi-lab-import-actions" },
+              h("label", { className: "mwi-overview-button mwi-overview-ghost-btn mwi-lab-import-file-btn" },
+                "选择文件",
+                h("input", {
+                  type: "file",
+                  accept: ".json,application/json",
+                  hidden: true,
+                  disabled: busy,
+                  onChange: this.handleFileChange
+                })),
+              h("div", { className: "mwi-lab-import-actions-right" },
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-ghost-btn",
+                  disabled: busy,
+                  onClick: () => this.props.onClose?.()
+                }, "取消"),
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-primary",
+                  disabled: busy || !inputText.trim(),
+                  onClick: () => this.parseAndPreview(inputText)
+                }, "解析预览")))),
+
+          mode === "preview" && h("div", { className: "mwi-lab-import-preview" },
+            h("ul", { className: "mwi-lab-import-list", "aria-label": "自动匹配预览" },
+              items.map(item => {
+                const canCheck = item.status === "replace" || item.status === "create" || item.status === "unchanged";
+                const isConflict = item.checked && item.targetLoadoutId && conflicts.has(`${item.targetLoadoutId}\0${item.name}`);
+                const badgeClass = isConflict
+                  ? "is-danger"
+                  : item.status === "replace" ? "is-replace"
+                    : item.status === "create" ? "is-create"
+                      : item.status === "unchanged" ? "is-unchanged"
+                        : item.status === "unmatched" ? "is-warn" : "is-danger";
+                const badgeText = isConflict ? "重复冲突" : item.statusText;
+                const monsterSub = item.monsterNames?.length ? item.monsterNames.join("/") : "";
+                const showMonsterSub = monsterSub && !item.name.includes(monsterSub);
+                return h("li", {
+                  key: item.id,
+                  className: "mwi-lab-import-row" + (!item.checked ? " is-unchecked" : "")
+                },
+                  h("input", {
+                    type: "checkbox",
+                    className: "mwi-lab-import-check",
+                    "aria-label": `导入 ${item.name}`,
+                    checked: Boolean(item.checked),
+                    disabled: busy || !canCheck,
+                    onChange: e => this.handleToggle(item.id, e.target.checked)
+                  }),
+                  h("div", { className: "mwi-lab-import-name-col" },
+                    h("span", { className: "mwi-lab-import-name", title: item.name }, item.name),
+                    showMonsterSub && h("span", { className: "mwi-lab-import-monsters" }, monsterSub)),
+                  h("select", {
+                    className: "mwi-lab-import-select",
+                    "aria-label": `${item.name} 的目标原生配装`,
+                    value: item.targetLoadoutId ? String(item.targetLoadoutId) : "",
+                    disabled: busy,
+                    onChange: e => this.handleTargetChange(item.id, e.target.value)
+                  },
+                    h("option", { value: "" }, "选择目标战斗配装…"),
+                    combat.map(lo => h("option", { key: lo.id, value: String(lo.id) }, lo.name))),
+                  h("span", {
+                    className: `mwi-lab-import-status ${badgeClass}`,
+                    title: item.error || badgeText
+                  }, badgeText));
+              })),
+            h("div", { className: "mwi-lab-import-footer" },
+              h("span", {
+                className: "mwi-lab-import-summary" + (conflicts.size ? " is-danger" : ""),
+                role: "status"
+              }, summaryText),
+              h("div", { className: "mwi-lab-import-actions-right" },
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-ghost-btn",
+                  disabled: busy,
+                  onClick: () => this.props.onClose?.()
+                }, "取消"),
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-primary",
+                  disabled: busy || !checkedItems.length || conflicts.size > 0,
+                  onClick: this.handleCommit
+                }, busy ? "导入中…" : `确认导入 (${checkedItems.length})`)))),
+
+          error && h("p", { className: "mwi-lab-import-error", role: "alert" }, error));
+      }
+    };
+  }
+
   function install(controller, panel, { React, codec, sprites }) {
     if (!(controller instanceof React.Component) || typeof controller.renderLoadout !== "function" ||
         typeof controller.renderMainView !== "function" || typeof controller.forceUpdate !== "function")
@@ -3465,10 +4346,12 @@
     const SceneCount = makeSceneCount(React);
     const countTracker = createCountTracker();
     const VirtualPanel = app.makeVirtualPanel?.(React, app.makeVirtualPreview?.(React, controller.constructor));
+    const BatchImportPanel = app.LabyrinthBatch ? makeBatchImportPanel(React) : null;
     const Card = makeCard(React, controller.constructor, SceneCount);
     const mounted = { panel, requirements: readRequirements(codec) };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
     let filterQuery = "", filterType = "all";
+    let batchImportOpen = false, batchImportToken = 0, batchImportToast = "", batchImportToastTimer = null;
     const h = React.createElement;
 
     function changeCollapsed(owner, change) {
@@ -3530,6 +4413,8 @@
         collapseSaveFailed = false;
         filterQuery = "";
         filterType = "all";
+        batchImportOpen = false;
+        batchImportToast = "";
       }
       const cards = rows.map(row => {
         const id = row.props?.["data-loadout-id"], loadout = props.characterLoadoutDict[id];
@@ -3637,12 +4522,59 @@
         })
       }, allCollapsed ? "全部展开" : "全部收起");
 
+      const batchImportBtn = BatchImportPanel && h("button", {
+        key: "mwi-overview-lab-import",
+        type: "button",
+        className: "mwi-overview-button" + (batchImportOpen ? " mwi-overview-scenes-active" : ""),
+        "aria-expanded": batchImportOpen,
+        onClick: () => {
+          batchImportOpen = !batchImportOpen;
+          if (batchImportOpen) {
+            batchImportToken++;
+            batchImportToast = "";
+          }
+          controller.forceUpdate();
+        }
+      }, "一键导入");
+
       const toolbar = h("div", { key: "mwi-overview-toolbar", className: "mwi-overview-toolbar" },
         segmented,
         filterControls,
         h("div", { className: "mwi-overview-toolbar-right" },
+          batchImportBtn,
           toggleAll),
         showGrid && collapseSaveFailed && h("span", { className: "mwi-overview-toolbar-note", role: "status" }, "折叠状态未能保存，刷新后可能恢复之前的状态。"));
+
+      const batchDrawer = batchImportOpen && BatchImportPanel && h(BatchImportPanel, {
+        key: `lab-batch-${owner}`,
+        owner,
+        nativeProps: props,
+        openToken: batchImportToken,
+        onClose: () => {
+          batchImportOpen = false;
+          controller.forceUpdate();
+        },
+        onImported: result => {
+          batchImportOpen = false;
+          const parts = [];
+          if (result.replaced) parts.push(`替换 ${result.replaced} 项`);
+          if (result.created) parts.push(`新建 ${result.created} 项`);
+          if (result.skipped) parts.push(`跳过 ${result.skipped} 项`);
+          batchImportToast = parts.length ? `一键导入完成：${parts.join("，")}` : "所有勾选项已一致，无需更新";
+          clearTimeout(batchImportToastTimer);
+          batchImportToastTimer = setTimeout(() => {
+            batchImportToast = "";
+            controller.forceUpdate();
+          }, 4200);
+          controller.forceUpdate();
+        }
+      });
+
+      const batchToastNode = !batchImportOpen && batchImportToast && h("p", {
+        key: "mwi-lab-import-toast",
+        className: "mwi-lab-import-toast",
+        role: "status"
+      }, batchImportToast);
 
       const gridContent = visibleCards.length
         ? h("div", { key: "mwi-overview-grid", [marker]: "" }, visibleCards)
@@ -3654,7 +4586,7 @@
             }, "清除筛选"));
 
       const mainChildren = children(React, main).flatMap(entry => !hasClass(entry, "characterLoadouts") ? [entry] : [toolbar,
-        showGrid ? gridContent : entry]);
+        batchDrawer, batchToastNode, showGrid ? gridContent : entry].filter(Boolean));
       if (VirtualPanel) {
         mainChildren.push(h(VirtualPanel, {
           key: "virtual-" + owner,
@@ -3733,6 +4665,24 @@
   "use strict";
   const userscriptPage = typeof unsafeWindow === "undefined" ? globalThis : unsafeWindow;
   const pageWindow = userscriptPage.wrappedJSObject || userscriptPage;
+  function mixedCombatSlots(rows, category) {
+    const result = { food: Array(3).fill(null), drinks: Array(3).fill(null) };
+    const pending = [];
+    for (const item of rows) {
+      const id = typeof item === "string" ? item : (item?.itemHrid ?? item?.hrid);
+      const field = category(id);
+      if (!field) continue;
+      const slots = result[field];
+      const index = item?.slotIndex;
+      if (Number.isInteger(index) && index >= 0 && index < 3) slots[index] = id;
+      else pending.push({ slots, id });
+    }
+    for (const { slots, id } of pending) {
+      const index = slots.indexOf(null);
+      if (index >= 0) slots[index] = id;
+    }
+    return result;
+  }
   function plannerCharacterName(character) {
     return (
       [
@@ -4040,7 +4990,9 @@
         return id;
       });
     }
-    if (setup.abilities || setup.food || setup.drinks) return { ...setup, triggerMap };
+    if (setup.abilities || setup.food || setup.drinks) {
+      return preset || abilityRules || supplyRules || Object.keys(triggerMap).length ? { ...setup, triggerMap } : setup;
+    }
   }
 
   function readNativeLoadoutPanel(characterId) {
@@ -4232,16 +5184,29 @@
       (Object.prototype.hasOwnProperty.call(setting, "labyrinthCoffeeCrateHrid") ||
         Object.prototype.hasOwnProperty.call(setting, "labyrinthFoodCrateHrid"))
     );
+    const hasLabCrates = Boolean(
+      lab &&
+      (Object.prototype.hasOwnProperty.call(lab, "coffeeCrateItemHrid") ||
+        Object.prototype.hasOwnProperty.call(lab, "foodCrateItemHrid"))
+    );
     let coffeeCrate = "";
     let foodCrate = "";
+    let cratesDetected = false;
     if (!runActive && hasSettingCrates) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
+      cratesDetected = true;
       detected = true;
-    } else if (lab) {
+    } else if (hasLabCrates) {
       coffeeCrate = String(lab.coffeeCrateItemHrid || "");
       foodCrate = String(lab.foodCrateItemHrid || "");
+      cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
+    } else if (hasSettingCrates) {
+      coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
+      foodCrate = String(setting.labyrinthFoodCrateHrid || "");
+      cratesDetected = true;
+      detected = true;
     }
     const crates = { coffee: coffeeCrate, food: foodCrate };
 
@@ -4279,6 +5244,7 @@
     const loadoutDict = state?.characterLoadoutDict ?? state?.characterLoadoutMap ?? null;
     const globalTriggerDict = state?.abilityCombatTriggersDict ?? state?.abilityCombatTriggersMap ?? null;
     const loadouts = {};
+    const assignedLoadoutIds = new Set();
     const skipThresholds = {};
 
     if (setting) {
@@ -4295,12 +5261,14 @@
         }
         const loadoutKey = "labyrinthLoadout" + suffix;
         const loadoutId = Number(setting[loadoutKey] || 0);
-        if (!(loadoutId > 0) || !loadoutDict) continue;
-        const rawLoadout = lookupLoadout(loadoutDict, loadoutId);
-        if (!rawLoadout || (rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "")) {
+        if (!(loadoutId > 0)) continue;
+        const rawLoadout = loadoutDict ? lookupLoadout(loadoutDict, loadoutId) : null;
+        if (rawLoadout && rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "") {
           continue;
         }
+        assignedLoadoutIds.add(Math.floor(loadoutId));
         detected = true;
+        if (!rawLoadout) continue;
         const equipment = {};
         for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
           const parsed = parseGameWearable(rawRef);
@@ -4350,6 +5318,7 @@
           }
         }
         loadouts[monsterHrid] = {
+          loadoutId: Math.floor(loadoutId),
           name: String(rawLoadout.name || ""),
           equipment,
           abilities: abList,
@@ -4363,7 +5332,9 @@
       source: "game-live",
       upgrades,
       crates,
+      ...(cratesDetected ? { cratesDetected: true } : {}),
       loadouts,
+      ...(assignedLoadoutIds.size > 0 ? { assignedLoadoutCount: Math.min(10, assignedLoadoutIds.size) } : {}),
       skipThresholds
     };
   }
@@ -4667,6 +5638,14 @@
     };
   }
 
+  function isCombatStockItem(item, id = item?.hrid) {
+    return Boolean(
+      item?.consumableDetail?.usableInActionTypeMap?.["/action_types/combat"] ||
+      (item?.categoryHrid === "/item_categories/scroll" &&
+        /^\/items\/seal_of_(?:combat_drop|attack_speed|cast_speed|damage|critical_rate|wisdom|rare_find)$/.test(id))
+    );
+  }
+
   function capturePlannerCharacterMinimized(lang, itemKinds, forSync, game = findMwiGameState(lang)) {
     const { items, ...full } = capturePlannerCharacter(lang, game);
     const itemDetailMap =
@@ -4674,55 +5653,35 @@
       game.state.itemDetailMap ||
       pageWindow.mwiHelper?.initClientData?.itemDetailMap ||
       pageWindow.mwi?.initClientData?.itemDetailMap ||
-      null;
-    const detailFor = (id) => gameEntry(itemDetailMap, id);
+      game.state.itemDetailDict;
     const consumableStock = Object.create(null);
     const dedup = new Map();
     let strippedCount = 0;
-    for (const row of items) {
-      if (!row || !row.itemHrid || !Number.isSafeInteger(row.count) || row.count <= 0) {
+    for (const { itemHrid, itemLocationHrid, count, enhancementLevel } of items) {
+      if (!itemHrid || !Number.isSafeInteger(count) || count <= 0 || String(itemLocationHrid).includes("market")) {
         strippedCount++;
         continue;
       }
-      if (String(row.itemLocationHrid || "").includes("market")) {
+      const meta = gameEntry(itemDetailMap, itemHrid) ?? gameEntry(game.state.itemDetailDict, itemHrid);
+      const kind = itemKinds?.[itemHrid];
+      if (meta ? isCombatStockItem(meta, itemHrid) : kind === "consumable") {
+        const total = (consumableStock[itemHrid] || 0) + count;
+        if (Number.isSafeInteger(total)) consumableStock[itemHrid] = total;
+        continue;
+      }
+      if (!(meta ? meta.equipmentDetail || meta.categoryHrid === "/item_categories/equipment" : kind === "equipment")) {
         strippedCount++;
         continue;
       }
-      const meta = detailFor(row.itemHrid);
-      if (
-        meta?.consumableDetail ||
-        meta?.categoryHrid === "/item_categories/scroll" ||
-        (!meta && itemKinds?.[row.itemHrid] === "consumable")
-      ) {
-        const total = (consumableStock[row.itemHrid] || 0) + row.count;
-        if (Number.isSafeInteger(total)) consumableStock[row.itemHrid] = total;
-        continue;
-      }
-      const gearMeta = meta ?? gameEntry(game.state.itemDetailDict, row.itemHrid);
-      const isEquipment = gearMeta
-        ? gearMeta.equipmentDetail || gearMeta.categoryHrid === "/item_categories/equipment"
-        : itemKinds?.[row.itemHrid] === "equipment";
-      if (!isEquipment) {
-        strippedCount++;
-        continue;
-      }
-      const enh = Math.max(0, Math.floor(Number(row.enhancementLevel || 0)));
-      const key = row.itemHrid + "@" + enh;
+      const enh = Math.max(0, Math.floor(Number(enhancementLevel || 0)));
+      const key = itemHrid + "@" + enh;
       const prev = dedup.get(key);
-      const loc = /^\/item_locations\/[a-z_]+$/.test(row.itemLocationHrid)
-        ? row.itemLocationHrid
-        : "/item_locations/inventory";
+      const loc = /^\/item_locations\/[a-z_]+$/.test(itemLocationHrid) ? itemLocationHrid : "/item_locations/inventory";
       if (prev) {
-        prev.count += Math.floor(row.count);
+        prev.count += count;
         if (loc !== "/item_locations/inventory") prev.itemLocationHrid = loc;
       } else {
-        dedup.set(key, {
-          stackKey: "eq:" + key,
-          itemHrid: row.itemHrid,
-          itemLocationHrid: loc,
-          count: Math.floor(row.count),
-          enhancementLevel: enh
-        });
+        dedup.set(key, { stackKey: "eq:" + key, itemHrid, itemLocationHrid: loc, count, enhancementLevel: enh });
       }
     }
     const accountProof = forSync && computeOwnerProof(game.host, game.state, game.character, true);
@@ -4792,7 +5751,22 @@
         loadoutId: Number(slot.characterLoadoutID ?? slot.characterLoadoutId) || 0
       });
     }
-    return { id, members: [...members.values()].slice(0, 4) };
+    const rawAction = [
+      info?.party?.actionHrid,
+      info?.party?.actionHRID,
+      info?.party?.combatActionHrid,
+      info?.actionHrid
+    ].find((v) => typeof v === "string" && /^\/actions\/combat\/[a-z0-9_]+$/.test(v));
+    const actionHrid = rawAction || undefined;
+    const rawTierCandidate = info?.party?.difficultyTier ?? info?.party?.tier ?? info?.difficultyTier;
+    const rawTier = rawTierCandidate == null || rawTierCandidate === "" ? NaN : Number(rawTierCandidate);
+    const difficultyTier = Number.isInteger(rawTier) && rawTier >= 0 && rawTier <= 5 ? rawTier : undefined;
+    return {
+      id,
+      members: [...members.values()].slice(0, 4),
+      ...(actionHrid && { actionHrid }),
+      ...(difficultyTier != null && { difficultyTier })
+    };
   }
 
   // The popups for party and guild-trial loadouts use the same reply slot.
@@ -4846,32 +5820,77 @@
         .filter((a) => Number.isInteger(a?.level) && a.level > 0)
         .map((a) => [Number(a.slotNumber), { abilityHrid: a.abilityHrid, level: a.level }])
     );
-    const food = [],
-      drinks = [];
-    for (const item of Array.isArray(raw.combatConsumables) ? raw.combatConsumables : []) {
-      if (
-        (isLoadout && item?.count === 0) ||
-        !isGameItemHrid(item?.itemHrid) ||
-        (itemKinds && itemKinds[item.itemHrid] !== "consumable")
-      )
-        continue;
-      const detail = gameEntry(game.state.itemDetailDict ?? game.state.itemDetailMap, item.itemHrid);
-      if (detail?.consumableDetail && !detail.consumableDetail.usableInActionTypeMap?.["/action_types/combat"])
-        continue;
-      const field = supplyFields ? supplyFields[item.itemHrid] : detail?.categoryHrid?.split("/").pop();
-      const slots = field === "food" ? food : field === "drinks" || field === "drink" ? drinks : null;
-      if (!slots) continue;
-      if (item.slotIndex != null && Number.isInteger(item.slotIndex) && item.slotIndex >= 0 && item.slotIndex < 3)
-        slots[item.slotIndex] = item.itemHrid;
-      else slots.push(item.itemHrid);
+    const detailMap =
+      game.state.itemDetailDict ??
+      game.state.itemDetailMap ??
+      game.state.initClientData?.itemDetailMap ??
+      pageWindow.mwiHelper?.initClientData?.itemDetailMap ??
+      pageWindow.mwi?.initClientData?.itemDetailMap;
+    const combatAction = "/action_types/combat";
+    const supplyCategory = (id) => {
+      if (!isGameItemHrid(id)) return null;
+      const detail = gameEntry(detailMap, id);
+      if (itemKinds && itemKinds[id] !== "consumable" && (Object.hasOwn(itemKinds, id) || !detail?.consumableDetail))
+        return null;
+      if (detail?.consumableDetail && !detail.consumableDetail.usableInActionTypeMap?.[combatAction]) return null;
+      const field = supplyFields?.[id] || detail?.categoryHrid?.split("/").pop();
+      return field === "food" ? "food" : field === "drinks" || field === "drink" ? "drinks" : null;
+    };
+    const readTypedSlots = (rows, expected) =>
+      Array.from({ length: 3 }, (_, i) => {
+        const row = gameEntry(rows, i);
+        const id = typeof row === "string" ? row : row?.itemHrid;
+        return supplyCategory(id) === expected ? id : null;
+      });
+    const actionSlot = (map, dict) => {
+      const src = map ?? dict;
+      return src && typeof src === "object" ? gameEntry(src, combatAction) : null;
+    };
+    const rawFood = [
+      raw.foodItemHrids,
+      raw.combatConsumables?.foodItemHrids,
+      raw.foodHrids,
+      actionSlot(raw.actionTypeFoodSlotsMap, raw.actionTypeFoodSlotsDict),
+      Array.isArray(raw.food) ? raw.food : raw.food?.[combatAction]
+    ].find(Array.isArray);
+    const rawDrinks = [
+      raw.drinkItemHrids,
+      raw.combatConsumables?.drinkItemHrids,
+      raw.drinkHrids,
+      actionSlot(raw.actionTypeDrinkSlotsMap, raw.actionTypeDrinkSlotsDict),
+      Array.isArray(raw.drinks) ? raw.drinks : raw.drinks?.[combatAction]
+    ].find(Array.isArray);
+    let food = rawFood ? readTypedSlots(rawFood, "food") : null;
+    let drinks = rawDrinks ? readTypedSlots(rawDrinks, "drinks") : null;
+    if (Array.isArray(raw.combatConsumables)) {
+      const mixed = mixedCombatSlots(raw.combatConsumables, supplyCategory);
+      if (!food || (!food.some(Boolean) && mixed.food.some(Boolean))) food = mixed.food;
+      if (!drinks || (!drinks.some(Boolean) && mixed.drinks.some(Boolean))) drinks = mixed.drinks;
     }
-    const combatRules = !isLoadout || raw.actionTypeHrid === "/action_types/combat";
+    const generalLoadout = isLoadout && raw.actionTypeHrid !== combatAction;
+    if (generalLoadout) {
+      if (food && !food.some(Boolean)) food = null;
+      if (drinks && !drinks.some(Boolean)) drinks = null;
+    }
+    const combatRules = !generalLoadout;
+    const abilityRules =
+      combatRules &&
+      (raw.abilityCombatTriggersMap ??
+        raw.abilityCombatTriggersDict ??
+        raw.combatAbilities?.abilityCombatTriggersMap ??
+        raw.triggerMap);
+    const supplyRules =
+      combatRules &&
+      (raw.consumableCombatTriggersMap ??
+        raw.consumableCombatTriggersDict ??
+        raw.combatConsumables?.consumableCombatTriggersMap ??
+        raw.triggerMap);
     const setup = readCombatSlots(
       Array.isArray(raw.equippedAbilities) && ((i) => bySlot.get(i)),
-      Array.isArray(raw.combatConsumables) && food,
-      Array.isArray(raw.combatConsumables) && drinks,
-      combatRules && raw.abilityCombatTriggersMap,
-      combatRules && raw.consumableCombatTriggersMap
+      food,
+      drinks,
+      abilityRules,
+      supplyRules
     );
     if (isLoadout) {
       if (!raw.hasLoadout || !["/action_types/combat", ""].includes(raw.actionTypeHrid)) return null;
@@ -4916,6 +5935,101 @@
     return { ...meta, player };
   }
 
+  function findMwiAccountState(host = location.hostname) {
+    const cleanHost = String(host || location.hostname || "")
+      .toLowerCase()
+      .replace(/^www\./, "");
+    const root = (pageWindow.document || document).getElementById("root");
+    const start =
+      root && Object.keys(root).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
+    const queue = start ? [root[start]] : [];
+    const seen = new Set();
+    let user = null;
+    let characters = null;
+    const pickUser = (obj) => {
+      const u = obj?.user;
+      if (
+        u &&
+        typeof u === "object" &&
+        Number.isSafeInteger(Number(u.id)) &&
+        Number(u.id) > 0 &&
+        typeof u.createdAt === "string" &&
+        u.createdAt.trim()
+      )
+        return u;
+      return null;
+    };
+    const pickChars = (obj) => {
+      for (const key of ["characters", "characterList", "accountCharacters"]) {
+        const list = obj?.[key];
+        if (!Array.isArray(list) || !list.length) continue;
+        const valid = list.filter(
+          (c) => c && typeof c === "object" && Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0
+        );
+        if (valid.length) return valid;
+      }
+      return null;
+    };
+    while (queue.length && seen.size < 2500 && (!user || !characters)) {
+      const f = queue.pop();
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      for (const bag of [f.stateNode?.state, f.stateNode?.props, f.memoizedProps, f.memoizedState]) {
+        if (!bag || typeof bag !== "object") continue;
+        if (!user) user = pickUser(bag);
+        if (!characters) characters = pickChars(bag);
+        if (bag.memoizedState && typeof bag.memoizedState === "object") {
+          if (!user) user = pickUser(bag.memoizedState);
+          if (!characters) characters = pickChars(bag.memoizedState);
+        }
+      }
+      queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
+    }
+    return user ? { host: cleanHost, user, characters } : null;
+  }
+
+  // Observe /characterSelect (or /v1/characters) to bind all characters on the same account.
+  async function plannerCharacterSelectProofs(host = location.hostname, fetchCharacters = globalThis.fetch) {
+    const account = findMwiAccountState(host);
+    if (!account?.user?.createdAt) return null;
+    const userId = Number(account.user.id);
+    let chars = Array.isArray(account.characters) ? account.characters : [];
+    if (!chars.length && fetchCharacters) {
+      const test = account.host.startsWith("test.");
+      const domain = account.host.replace(/^test\./, "");
+      const response = await fetchCharacters("https://" + (test ? "api-test." : "api.") + domain + "/v1/characters", {
+        credentials: "include"
+      });
+      if (response.ok) {
+        const body = await response.json();
+        if (Array.isArray(body?.characters)) chars = body.characters;
+      }
+    }
+    const valid = chars
+      .filter((c) => {
+        const id = Number(c?.id);
+        const uid = c?.userID ?? c?.userId;
+        return Number.isSafeInteger(id) && id > 0 && (!uid || Number(uid) === userId);
+      })
+      .slice(0, 4);
+    if (!valid.length) return null;
+    const state = { user: account.user };
+    const accountProof = computeOwnerProof(account.host, state, { id: Number(valid[0].id), userID: userId }, true);
+    if (!accountProof) return null;
+    const proofs = Object.fromEntries(
+      valid
+        .map((c) => [Number(c.id), computeOwnerProof(account.host, state, { id: Number(c.id), userID: userId })])
+        .filter(([, proof]) => Boolean(proof))
+    );
+    if (!Object.keys(proofs).length) return null;
+    return {
+      accountProof,
+      proofs,
+      env: account.host.startsWith("test.") ? "test" : "live",
+      characterIds: Object.keys(proofs).map(Number)
+    };
+  }
+
   // Only the game's own character-selection endpoint is used for legacy account verification.
   async function plannerSiblingProofs(game, fetchCharacters = globalThis.fetch) {
     if (!fetchCharacters || !game.state.user?.createdAt) return {};
@@ -4948,20 +6062,37 @@
       characterAchievements: p.achievements?.map((a) => ({ ...a, isCompleted: a.completed })),
       wearableItemMap:
         p.equipment && Object.fromEntries(p.equipment.map((i) => [i.slotHrid, { ...i, itemLocationHrid: i.slotHrid }])),
-      characterHouseRoomMap: p.houseRooms && Object.fromEntries(p.houseRooms.map((r) => [r.roomHrid, r.level]))
+      characterHouseRoomMap: p.houseRooms && Object.fromEntries(p.houseRooms.map((r) => [r.roomHrid, r.level])),
+      guildBuffLevelMap: p.guildBuffLevelMap ?? p.guildBuffs ?? row.guildBuffLevelMap,
+      combatConsumables: p.combatConsumables ?? row.combatConsumables,
+      foodItemHrids: p.foodItemHrids ?? row.foodItemHrids,
+      drinkItemHrids: p.drinkItemHrids ?? row.drinkItemHrids,
+      actionTypeFoodSlotsMap: p.actionTypeFoodSlotsMap ?? row.actionTypeFoodSlotsMap,
+      actionTypeDrinkSlotsMap: p.actionTypeDrinkSlotsMap ?? row.actionTypeDrinkSlotsMap,
+      abilityCombatTriggersMap: p.abilityCombatTriggersMap ?? row.abilityCombatTriggersMap,
+      consumableCombatTriggersMap: p.consumableCombatTriggersMap ?? row.consumableCombatTriggersMap,
+      triggerMap: p.triggerMap ?? row.triggerMap
     };
     return readFragment(game, raw, false, observedAt);
   }
 
   async function readPlannerInviteViews(game, idb, readFragment = globalThis.MwiPlannerViewedFragment) {
     const dbName = "mwi-guild-invite-tracker";
-    if (!idb?.databases || !(await idb.databases()).some((db) => db.name === dbName)) return [];
+    if (!idb?.databases) return [];
     const namespace = location.hostname.toLowerCase() + "|character:" + game.character.id;
     return new Promise((resolve) => {
       let db,
+        tx,
         settled = false;
       const latest = new Map();
-      const timer = setTimeout(finish, 8000);
+      const timer = setTimeout(() => {
+        try {
+          tx?.abort();
+        } catch {
+          /* Already completed. */
+        }
+        finish();
+      }, 3000);
       function finish() {
         if (settled) return;
         settled = true;
@@ -4969,39 +6100,49 @@
         db?.close();
         resolve([...latest.values()]);
       }
-      const open = idb.open(dbName);
-      open.onupgradeneeded = () => open.transaction.abort();
-      open.onerror = finish;
-      open.onsuccess = () => {
-        db = open.result;
-        if (settled) {
-          db.close();
-          return;
-        }
-        clearTimeout(timer);
+      function readCursor() {
         if (!db.objectStoreNames.contains("profileObservations")) return finish();
-        const tx = db.transaction("profileObservations", "readonly");
+        tx = db.transaction("profileObservations", "readonly");
         tx.oncomplete = tx.onerror = tx.onabort = finish;
         const store = tx.objectStore("profileObservations");
-        if (!store.indexNames.contains("namespace_viewed")) return;
+        if (!store.indexNames.contains("namespace_viewed")) return finish();
         const range = IDBKeyRange.bound([namespace, ""], [namespace, []]);
         const cursor = store.index("namespace_viewed").openCursor(range);
         cursor.onsuccess = () => {
           const entry = cursor.result;
-          if (!entry) return;
+          if (settled || !entry) return;
           try {
             const fragment = plannerInviteFragment(game, entry.value, readFragment);
             if (fragment) {
-              // This index visits stored ISO timestamps in order. Keep fields missing from later partial views.
+              // The index visits ISO timestamps in order. Refresh the insertion order along with the fields.
               fragment.player = { ...latest.get(fragment.characterId)?.player, ...fragment.player };
+              latest.delete(fragment.characterId);
               latest.set(fragment.characterId, fragment);
             }
           } catch {
-            /* Skip one malformed old observation and continue with the next. */
+            /* Skip one malformed old observation. */
           }
           entry.continue();
         };
-      };
+      }
+      Promise.resolve()
+        .then(() => idb.databases())
+        .then((names) => {
+          if (settled || !names.some((entry) => entry.name === dbName)) return finish();
+          const open = idb.open(dbName);
+          open.onupgradeneeded = () => open.transaction.abort();
+          open.onerror = finish;
+          open.onsuccess = () => {
+            db = open.result;
+            if (settled) return db.close();
+            try {
+              readCursor();
+            } catch {
+              finish();
+            }
+          };
+        })
+        .catch(finish);
     });
   }
 
@@ -5010,7 +6151,7 @@
     if (readerOptions) return readerOptions;
     const itemKinds = Object.create(null),
       supplyFields = Object.create(null);
-    for (const id of "/items/alchemy_tea /items/apple_gummy /items/apple_yogurt /items/artisan_tea /items/attack_coffee /items/blackberry_cake /items/blackberry_donut /items/blessed_tea /items/blueberry_cake /items/blueberry_donut /items/brewing_tea /items/catalytic_tea /items/channeling_coffee /items/cheesesmithing_tea /items/cooking_tea /items/crafting_tea /items/critical_coffee /items/cupcake /items/defense_coffee /items/donut /items/dragon_fruit_gummy /items/dragon_fruit_yogurt /items/efficiency_tea /items/enhancing_tea /items/foraging_tea /items/gathering_tea /items/gourmet_tea /items/gummy /items/intelligence_coffee /items/lucky_coffee /items/magic_coffee /items/marsberry_cake /items/marsberry_donut /items/melee_coffee /items/milking_tea /items/mooberry_cake /items/mooberry_donut /items/orange_gummy /items/orange_yogurt /items/peach_gummy /items/peach_yogurt /items/plum_gummy /items/plum_yogurt /items/processing_tea /items/ranged_coffee /items/seal_of_action_speed /items/seal_of_attack_speed /items/seal_of_cast_speed /items/seal_of_combat_drop /items/seal_of_critical_rate /items/seal_of_damage /items/seal_of_efficiency /items/seal_of_gathering /items/seal_of_gourmet /items/seal_of_processing /items/seal_of_rare_find /items/seal_of_wisdom /items/spaceberry_cake /items/spaceberry_donut /items/stamina_coffee /items/star_fruit_gummy /items/star_fruit_yogurt /items/strawberry_cake /items/strawberry_donut /items/super_alchemy_tea /items/super_attack_coffee /items/super_brewing_tea /items/super_cheesesmithing_tea /items/super_cooking_tea /items/super_crafting_tea /items/super_defense_coffee /items/super_enhancing_tea /items/super_foraging_tea /items/super_intelligence_coffee /items/super_magic_coffee /items/super_melee_coffee /items/super_milking_tea /items/super_ranged_coffee /items/super_stamina_coffee /items/super_tailoring_tea /items/super_woodcutting_tea /items/swiftness_coffee /items/tailoring_tea /items/ultra_alchemy_tea /items/ultra_attack_coffee /items/ultra_brewing_tea /items/ultra_cheesesmithing_tea /items/ultra_cooking_tea /items/ultra_crafting_tea /items/ultra_defense_coffee /items/ultra_enhancing_tea /items/ultra_foraging_tea /items/ultra_intelligence_coffee /items/ultra_magic_coffee /items/ultra_melee_coffee /items/ultra_milking_tea /items/ultra_ranged_coffee /items/ultra_stamina_coffee /items/ultra_tailoring_tea /items/ultra_woodcutting_tea /items/wisdom_coffee /items/wisdom_tea /items/woodcutting_tea /items/yogurt".split(
+    for (const id of "/items/apple_gummy /items/apple_yogurt /items/attack_coffee /items/blackberry_cake /items/blackberry_donut /items/blueberry_cake /items/blueberry_donut /items/channeling_coffee /items/critical_coffee /items/cupcake /items/defense_coffee /items/donut /items/dragon_fruit_gummy /items/dragon_fruit_yogurt /items/gummy /items/intelligence_coffee /items/lucky_coffee /items/magic_coffee /items/marsberry_cake /items/marsberry_donut /items/melee_coffee /items/mooberry_cake /items/mooberry_donut /items/orange_gummy /items/orange_yogurt /items/peach_gummy /items/peach_yogurt /items/plum_gummy /items/plum_yogurt /items/ranged_coffee /items/seal_of_attack_speed /items/seal_of_cast_speed /items/seal_of_combat_drop /items/seal_of_critical_rate /items/seal_of_damage /items/seal_of_rare_find /items/seal_of_wisdom /items/spaceberry_cake /items/spaceberry_donut /items/stamina_coffee /items/star_fruit_gummy /items/star_fruit_yogurt /items/strawberry_cake /items/strawberry_donut /items/super_attack_coffee /items/super_defense_coffee /items/super_intelligence_coffee /items/super_magic_coffee /items/super_melee_coffee /items/super_ranged_coffee /items/super_stamina_coffee /items/swiftness_coffee /items/ultra_attack_coffee /items/ultra_defense_coffee /items/ultra_intelligence_coffee /items/ultra_magic_coffee /items/ultra_melee_coffee /items/ultra_ranged_coffee /items/ultra_stamina_coffee /items/wisdom_coffee /items/yogurt".split(
       " "
     ))
       itemKinds[id] = "consumable";
@@ -5031,7 +6172,7 @@
   }
   globalThis.MwiPlannerViewedFragment = (game, raw, loadout, at) =>
     plannerViewedFragment(game, raw, loadout, at, linkReaderOptions());
-  globalThis.MwiPlannerCaptureForLink = async function () {
+  function captureStableLinkGame() {
     const game = findMwiGameState();
     const chosen = new URLSearchParams(location.search).get("characterId");
     const userId = game.character.userID ?? game.character.userId;
@@ -5044,6 +6185,15 @@
     }
     const snapshot = capturePlannerCharacterMinimized(undefined, linkReaderOptions().itemKinds, true, game);
     delete snapshot.consumableStock;
+    return { game, snapshot };
+  }
+  globalThis.MwiPlannerCaptureSnapshotSync = function () {
+    const { snapshot } = captureStableLinkGame();
+    delete snapshot.accountProof;
+    return snapshot;
+  };
+  globalThis.MwiPlannerCaptureForLink = async function () {
+    const { game, snapshot } = captureStableLinkGame();
     let teammate;
     try {
       teammate = captureViewedPlannerTeammate(game);
@@ -5056,7 +6206,12 @@
       const current = plannerCurrentParty(game);
       const ownerKey = (game.host.startsWith("test.") ? "test:" : "live:") + game.character.id;
       const members = current.members.map((row) => {
-        const member = { characterId: row.characterId, name: row.name };
+        const member = {
+          characterId: row.characterId,
+          name: row.name,
+          loadoutId: row.loadoutId,
+          expectsSelectedLoadout: row.loadoutId > 0
+        };
         if (teammate?.characterId === row.characterId && (!row.name || row.name === teammate.name)) {
           if (teammate.player) member.profile = teammate;
           if (teammate.preset)
@@ -5067,7 +6222,14 @@
         }
         return member;
       });
-      party = { ownerKey, id: current.id, observedAt: Date.now(), members };
+      party = {
+        ownerKey,
+        id: current.id,
+        observedAt: Date.now(),
+        members,
+        actionHrid: current.actionHrid,
+        difficultyTier: current.difficultyTier
+      };
     }
     // The guild reader only returns minimized records belonging to this character.
     try {
@@ -5116,6 +6278,101 @@
   const rowPrefix = "NavigationBar_minorNavigationLink__";
   const plannerUrl = "https://layu.love/";
 
+  function readLocale() {
+    let savedLocale;
+    try {
+      savedLocale = window.localStorage.getItem("i18nextLng");
+    } catch {
+      // The browser may block access to local storage.
+    }
+    return savedLocale || window.navigator?.language || document.documentElement?.lang || "en";
+  }
+
+  function isDesktopClient() {
+    return (
+      /\b(?:Electron|Valve Steam)\b/i.test(window.navigator?.userAgent || "") ||
+      Boolean(window.process?.versions?.electron)
+    );
+  }
+
+  function copyTextSync(text) {
+    try {
+      if (typeof GM_setClipboard === "function") {
+        GM_setClipboard(text, "text");
+        return true;
+      }
+    } catch {
+      // Fall through to DOM and Clipboard API fallbacks.
+    }
+    let copied = false;
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
+      (document.body || document.documentElement)?.appendChild(ta);
+      ta.focus();
+      ta.select();
+      copied = Boolean(document.execCommand?.("copy"));
+      ta.remove();
+    } catch {
+      // Fall through to Clipboard API fallback.
+    }
+    if (!copied) {
+      try {
+        if (typeof window.navigator?.clipboard?.writeText === "function") {
+          window.navigator.clipboard.writeText(text).catch(() => {});
+          return true;
+        }
+      } catch {
+        // Ignore clipboard errors.
+      }
+    }
+    return copied;
+  }
+
+  function copySnapshotForExternalBrowser() {
+    try {
+      const snap = globalThis.MwiPlannerCaptureSnapshotSync?.();
+      if (!snap || !(Number(snap.characterId) > 0) || !snap.name) return false;
+      return copyTextSync(JSON.stringify(snap));
+    } catch {
+      return false;
+    }
+  }
+
+  function flashCopiedHint(link) {
+    if (!link) return;
+    const locale = readLocale();
+    const hint = /^zh-(?:tw|hk|mo|hant)(?:-|$)/i.test(locale)
+      ? "已複製，去瀏覽器貼上"
+      : /^zh(?:-|$)/i.test(locale)
+        ? "已复制，去浏览器粘贴"
+        : "Copied, paste in browser";
+    const original = link.dataset?.layuOrigText || link.textContent;
+    if (link.dataset) link.dataset.layuOrigText = original;
+    link.textContent = `${original} (${hint})`;
+    window.clearTimeout(Number(link.dataset?.layuHintTimer || 0));
+    const timer = window.setTimeout(() => {
+      if (link.textContent.includes(hint)) link.textContent = link.dataset?.layuOrigText || original;
+      if (link.dataset) delete link.dataset.layuHintTimer;
+    }, 4500);
+    if (link.dataset) link.dataset.layuHintTimer = String(timer);
+  }
+
+  function prepareClipboardFallback(link, route) {
+    const copied = copySnapshotForExternalBrowser();
+    const cleanHref = `${plannerUrl}?mwi_entry=${route}#${route}`;
+    if (copied && link) {
+      link.href = `${plannerUrl}?mwi_entry=${route}&mwi_clip=1#${route}`;
+      flashCopiedHint(link);
+      window.setTimeout(() => {
+        if (link.href.includes("mwi_clip=1")) link.href = cleanHref;
+      }, 1000);
+    }
+    return copied;
+  }
+
   // Only a random rendezvous ID appears in the address. The new tab cannot navigate the game tab.
   function openPlanner(route, kind, readPayload) {
     const id = window.crypto.randomUUID();
@@ -5155,6 +6412,8 @@
   // Each isolated userscript world can launch its own room, even when another owns the sidebar.
   globalThis.MwiPlannerOpenLabyrinthRoom = (room) => openPlanner("simulator", "room", () => room);
 
+  globalThis.MwiPlannerOpenRoomInOptimizer = (room) => openPlanner("labyrinth", "room", () => room);
+
   async function captureBundle() {
     const bundle = { schema: "mwi-planner-sync-v2", snapshots: [], teammates: [] };
     try {
@@ -5170,13 +6429,29 @@
     const root = document.documentElement;
     // The DOM is shared even when the userscript manager gives each script its own sandbox.
     const clickOwner = "data-layu-planner-sidebar-handoff";
-    if (!root.hasAttribute(clickOwner)) {
-      root.setAttribute(clickOwner, "");
+    const fallbackOwner = "data-layu-planner-sidebar-clip-fallback";
+    if (!root.hasAttribute(fallbackOwner)) {
+      root.setAttribute(fallbackOwner, "");
+      const ownsHandoff = !root.hasAttribute(clickOwner);
+      if (ownsHandoff) root.setAttribute(clickOwner, "");
       const onLinkClick = (event) => {
         if (!event.isTrusted || event.defaultPrevented || event.button !== (event.type === "auxclick" ? 1 : 0)) return;
-        const route = event.target.closest?.(`a[${linkAttribute}]`)?.getAttribute(linkAttribute);
+        const link = event.target.closest?.(`a[${linkAttribute}]`);
+        const route = link?.getAttribute(linkAttribute);
         if (!["labyrinth", "simulator"].includes(route)) return;
-        if (openPlanner(route, "bundle", captureBundle)) event.preventDefault();
+        if (isDesktopClient()) {
+          if (event.type === "click") {
+            prepareClipboardFallback(link, route);
+            event.stopImmediatePropagation?.();
+          }
+          return;
+        }
+        if (!ownsHandoff) return;
+        if (openPlanner(route, "bundle", captureBundle)) {
+          event.preventDefault();
+        } else if (event.type === "click") {
+          prepareClipboardFallback(link, route);
+        }
       };
       document.addEventListener("click", onLinkClick, true);
       document.addEventListener("auxclick", onLinkClick, true);
@@ -5187,7 +6462,8 @@
         const upgrade = () => {
           for (const link of root.querySelectorAll("a[" + linkAttribute + "]")) {
             const route = link.getAttribute(linkAttribute);
-            if (["labyrinth", "simulator"].includes(route)) link.href = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (["labyrinth", "simulator"].includes(route))
+              link.href = plannerUrl + "?mwi_entry=" + route + "#" + route;
           }
         };
         new MutationObserver(upgrade).observe(root, { childList: true, subtree: true });
@@ -5211,13 +6487,7 @@
     const [labyrinth, simulator] = entries;
 
     function localize() {
-      let savedLocale;
-      try {
-        savedLocale = window.localStorage.getItem("i18nextLng");
-      } catch {
-        // The browser may block access to local storage.
-      }
-      const locale = savedLocale || window.navigator.language || root.lang || "en";
+      const locale = readLocale();
       const [hint, ...names] = /^zh-(?:tw|hk|mo|hant)(?:-|$)/i.test(locale)
         ? ["在新分頁開啟", "迷宮配裝優化 LAYU", "超級戰鬥模擬器 LAYU"]
         : /^zh(?:-|$)/i.test(locale)
@@ -5225,8 +6495,10 @@
           : ["opens in a new tab", "Labyrinth Gear Optimizer LAYU", "Super Combat Simulator LAYU"];
       entries.forEach((link, index) => {
         const name = names[index];
-        if (link.textContent === name) return;
-        link.textContent = name;
+        if (link.dataset) link.dataset.layuOrigText = name;
+        if (!link.dataset?.layuHintTimer && link.textContent !== name) {
+          link.textContent = name;
+        }
         link.setAttribute("aria-label", `${name} (${hint})`);
       });
     }

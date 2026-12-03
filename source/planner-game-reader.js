@@ -3,6 +3,24 @@
   "use strict";
   const userscriptPage = typeof unsafeWindow === "undefined" ? globalThis : unsafeWindow;
   const pageWindow = userscriptPage.wrappedJSObject || userscriptPage;
+  function mixedCombatSlots(rows, category) {
+    const result = { food: Array(3).fill(null), drinks: Array(3).fill(null) };
+    const pending = [];
+    for (const item of rows) {
+      const id = typeof item === "string" ? item : (item?.itemHrid ?? item?.hrid);
+      const field = category(id);
+      if (!field) continue;
+      const slots = result[field];
+      const index = item?.slotIndex;
+      if (Number.isInteger(index) && index >= 0 && index < 3) slots[index] = id;
+      else pending.push({ slots, id });
+    }
+    for (const { slots, id } of pending) {
+      const index = slots.indexOf(null);
+      if (index >= 0) slots[index] = id;
+    }
+    return result;
+  }
   function plannerCharacterName(character) {
     return (
       [
@@ -310,7 +328,9 @@
         return id;
       });
     }
-    if (setup.abilities || setup.food || setup.drinks) return { ...setup, triggerMap };
+    if (setup.abilities || setup.food || setup.drinks) {
+      return preset || abilityRules || supplyRules || Object.keys(triggerMap).length ? { ...setup, triggerMap } : setup;
+    }
   }
 
   function readNativeLoadoutPanel(characterId) {
@@ -502,16 +522,29 @@
       (Object.prototype.hasOwnProperty.call(setting, "labyrinthCoffeeCrateHrid") ||
         Object.prototype.hasOwnProperty.call(setting, "labyrinthFoodCrateHrid"))
     );
+    const hasLabCrates = Boolean(
+      lab &&
+      (Object.prototype.hasOwnProperty.call(lab, "coffeeCrateItemHrid") ||
+        Object.prototype.hasOwnProperty.call(lab, "foodCrateItemHrid"))
+    );
     let coffeeCrate = "";
     let foodCrate = "";
+    let cratesDetected = false;
     if (!runActive && hasSettingCrates) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
+      cratesDetected = true;
       detected = true;
-    } else if (lab) {
+    } else if (hasLabCrates) {
       coffeeCrate = String(lab.coffeeCrateItemHrid || "");
       foodCrate = String(lab.foodCrateItemHrid || "");
+      cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
+    } else if (hasSettingCrates) {
+      coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
+      foodCrate = String(setting.labyrinthFoodCrateHrid || "");
+      cratesDetected = true;
+      detected = true;
     }
     const crates = { coffee: coffeeCrate, food: foodCrate };
 
@@ -549,6 +582,7 @@
     const loadoutDict = state?.characterLoadoutDict ?? state?.characterLoadoutMap ?? null;
     const globalTriggerDict = state?.abilityCombatTriggersDict ?? state?.abilityCombatTriggersMap ?? null;
     const loadouts = {};
+    const assignedLoadoutIds = new Set();
     const skipThresholds = {};
 
     if (setting) {
@@ -565,12 +599,14 @@
         }
         const loadoutKey = "labyrinthLoadout" + suffix;
         const loadoutId = Number(setting[loadoutKey] || 0);
-        if (!(loadoutId > 0) || !loadoutDict) continue;
-        const rawLoadout = lookupLoadout(loadoutDict, loadoutId);
-        if (!rawLoadout || (rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "")) {
+        if (!(loadoutId > 0)) continue;
+        const rawLoadout = loadoutDict ? lookupLoadout(loadoutDict, loadoutId) : null;
+        if (rawLoadout && rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "") {
           continue;
         }
+        assignedLoadoutIds.add(Math.floor(loadoutId));
         detected = true;
+        if (!rawLoadout) continue;
         const equipment = {};
         for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
           const parsed = parseGameWearable(rawRef);
@@ -620,6 +656,7 @@
           }
         }
         loadouts[monsterHrid] = {
+          loadoutId: Math.floor(loadoutId),
           name: String(rawLoadout.name || ""),
           equipment,
           abilities: abList,
@@ -633,7 +670,9 @@
       source: "game-live",
       upgrades,
       crates,
+      ...(cratesDetected ? { cratesDetected: true } : {}),
       loadouts,
+      ...(assignedLoadoutIds.size > 0 ? { assignedLoadoutCount: Math.min(10, assignedLoadoutIds.size) } : {}),
       skipThresholds
     };
   }
@@ -937,6 +976,14 @@
     };
   }
 
+  function isCombatStockItem(item, id = item?.hrid) {
+    return Boolean(
+      item?.consumableDetail?.usableInActionTypeMap?.["/action_types/combat"] ||
+      (item?.categoryHrid === "/item_categories/scroll" &&
+        /^\/items\/seal_of_(?:combat_drop|attack_speed|cast_speed|damage|critical_rate|wisdom|rare_find)$/.test(id))
+    );
+  }
+
   function capturePlannerCharacterMinimized(lang, itemKinds, forSync, game = findMwiGameState(lang)) {
     const { items, ...full } = capturePlannerCharacter(lang, game);
     const itemDetailMap =
@@ -944,55 +991,35 @@
       game.state.itemDetailMap ||
       pageWindow.mwiHelper?.initClientData?.itemDetailMap ||
       pageWindow.mwi?.initClientData?.itemDetailMap ||
-      null;
-    const detailFor = (id) => gameEntry(itemDetailMap, id);
+      game.state.itemDetailDict;
     const consumableStock = Object.create(null);
     const dedup = new Map();
     let strippedCount = 0;
-    for (const row of items) {
-      if (!row || !row.itemHrid || !Number.isSafeInteger(row.count) || row.count <= 0) {
+    for (const { itemHrid, itemLocationHrid, count, enhancementLevel } of items) {
+      if (!itemHrid || !Number.isSafeInteger(count) || count <= 0 || String(itemLocationHrid).includes("market")) {
         strippedCount++;
         continue;
       }
-      if (String(row.itemLocationHrid || "").includes("market")) {
+      const meta = gameEntry(itemDetailMap, itemHrid) ?? gameEntry(game.state.itemDetailDict, itemHrid);
+      const kind = itemKinds?.[itemHrid];
+      if (meta ? isCombatStockItem(meta, itemHrid) : kind === "consumable") {
+        const total = (consumableStock[itemHrid] || 0) + count;
+        if (Number.isSafeInteger(total)) consumableStock[itemHrid] = total;
+        continue;
+      }
+      if (!(meta ? meta.equipmentDetail || meta.categoryHrid === "/item_categories/equipment" : kind === "equipment")) {
         strippedCount++;
         continue;
       }
-      const meta = detailFor(row.itemHrid);
-      if (
-        meta?.consumableDetail ||
-        meta?.categoryHrid === "/item_categories/scroll" ||
-        (!meta && itemKinds?.[row.itemHrid] === "consumable")
-      ) {
-        const total = (consumableStock[row.itemHrid] || 0) + row.count;
-        if (Number.isSafeInteger(total)) consumableStock[row.itemHrid] = total;
-        continue;
-      }
-      const gearMeta = meta ?? gameEntry(game.state.itemDetailDict, row.itemHrid);
-      const isEquipment = gearMeta
-        ? gearMeta.equipmentDetail || gearMeta.categoryHrid === "/item_categories/equipment"
-        : itemKinds?.[row.itemHrid] === "equipment";
-      if (!isEquipment) {
-        strippedCount++;
-        continue;
-      }
-      const enh = Math.max(0, Math.floor(Number(row.enhancementLevel || 0)));
-      const key = row.itemHrid + "@" + enh;
+      const enh = Math.max(0, Math.floor(Number(enhancementLevel || 0)));
+      const key = itemHrid + "@" + enh;
       const prev = dedup.get(key);
-      const loc = /^\/item_locations\/[a-z_]+$/.test(row.itemLocationHrid)
-        ? row.itemLocationHrid
-        : "/item_locations/inventory";
+      const loc = /^\/item_locations\/[a-z_]+$/.test(itemLocationHrid) ? itemLocationHrid : "/item_locations/inventory";
       if (prev) {
-        prev.count += Math.floor(row.count);
+        prev.count += count;
         if (loc !== "/item_locations/inventory") prev.itemLocationHrid = loc;
       } else {
-        dedup.set(key, {
-          stackKey: "eq:" + key,
-          itemHrid: row.itemHrid,
-          itemLocationHrid: loc,
-          count: Math.floor(row.count),
-          enhancementLevel: enh
-        });
+        dedup.set(key, { stackKey: "eq:" + key, itemHrid, itemLocationHrid: loc, count, enhancementLevel: enh });
       }
     }
     const accountProof = forSync && computeOwnerProof(game.host, game.state, game.character, true);
@@ -1062,7 +1089,22 @@
         loadoutId: Number(slot.characterLoadoutID ?? slot.characterLoadoutId) || 0
       });
     }
-    return { id, members: [...members.values()].slice(0, 4) };
+    const rawAction = [
+      info?.party?.actionHrid,
+      info?.party?.actionHRID,
+      info?.party?.combatActionHrid,
+      info?.actionHrid
+    ].find((v) => typeof v === "string" && /^\/actions\/combat\/[a-z0-9_]+$/.test(v));
+    const actionHrid = rawAction || undefined;
+    const rawTierCandidate = info?.party?.difficultyTier ?? info?.party?.tier ?? info?.difficultyTier;
+    const rawTier = rawTierCandidate == null || rawTierCandidate === "" ? NaN : Number(rawTierCandidate);
+    const difficultyTier = Number.isInteger(rawTier) && rawTier >= 0 && rawTier <= 5 ? rawTier : undefined;
+    return {
+      id,
+      members: [...members.values()].slice(0, 4),
+      ...(actionHrid && { actionHrid }),
+      ...(difficultyTier != null && { difficultyTier })
+    };
   }
 
   // The popups for party and guild-trial loadouts use the same reply slot.
@@ -1116,32 +1158,77 @@
         .filter((a) => Number.isInteger(a?.level) && a.level > 0)
         .map((a) => [Number(a.slotNumber), { abilityHrid: a.abilityHrid, level: a.level }])
     );
-    const food = [],
-      drinks = [];
-    for (const item of Array.isArray(raw.combatConsumables) ? raw.combatConsumables : []) {
-      if (
-        (isLoadout && item?.count === 0) ||
-        !isGameItemHrid(item?.itemHrid) ||
-        (itemKinds && itemKinds[item.itemHrid] !== "consumable")
-      )
-        continue;
-      const detail = gameEntry(game.state.itemDetailDict ?? game.state.itemDetailMap, item.itemHrid);
-      if (detail?.consumableDetail && !detail.consumableDetail.usableInActionTypeMap?.["/action_types/combat"])
-        continue;
-      const field = supplyFields ? supplyFields[item.itemHrid] : detail?.categoryHrid?.split("/").pop();
-      const slots = field === "food" ? food : field === "drinks" || field === "drink" ? drinks : null;
-      if (!slots) continue;
-      if (item.slotIndex != null && Number.isInteger(item.slotIndex) && item.slotIndex >= 0 && item.slotIndex < 3)
-        slots[item.slotIndex] = item.itemHrid;
-      else slots.push(item.itemHrid);
+    const detailMap =
+      game.state.itemDetailDict ??
+      game.state.itemDetailMap ??
+      game.state.initClientData?.itemDetailMap ??
+      pageWindow.mwiHelper?.initClientData?.itemDetailMap ??
+      pageWindow.mwi?.initClientData?.itemDetailMap;
+    const combatAction = "/action_types/combat";
+    const supplyCategory = (id) => {
+      if (!isGameItemHrid(id)) return null;
+      const detail = gameEntry(detailMap, id);
+      if (itemKinds && itemKinds[id] !== "consumable" && (Object.hasOwn(itemKinds, id) || !detail?.consumableDetail))
+        return null;
+      if (detail?.consumableDetail && !detail.consumableDetail.usableInActionTypeMap?.[combatAction]) return null;
+      const field = supplyFields?.[id] || detail?.categoryHrid?.split("/").pop();
+      return field === "food" ? "food" : field === "drinks" || field === "drink" ? "drinks" : null;
+    };
+    const readTypedSlots = (rows, expected) =>
+      Array.from({ length: 3 }, (_, i) => {
+        const row = gameEntry(rows, i);
+        const id = typeof row === "string" ? row : row?.itemHrid;
+        return supplyCategory(id) === expected ? id : null;
+      });
+    const actionSlot = (map, dict) => {
+      const src = map ?? dict;
+      return src && typeof src === "object" ? gameEntry(src, combatAction) : null;
+    };
+    const rawFood = [
+      raw.foodItemHrids,
+      raw.combatConsumables?.foodItemHrids,
+      raw.foodHrids,
+      actionSlot(raw.actionTypeFoodSlotsMap, raw.actionTypeFoodSlotsDict),
+      Array.isArray(raw.food) ? raw.food : raw.food?.[combatAction]
+    ].find(Array.isArray);
+    const rawDrinks = [
+      raw.drinkItemHrids,
+      raw.combatConsumables?.drinkItemHrids,
+      raw.drinkHrids,
+      actionSlot(raw.actionTypeDrinkSlotsMap, raw.actionTypeDrinkSlotsDict),
+      Array.isArray(raw.drinks) ? raw.drinks : raw.drinks?.[combatAction]
+    ].find(Array.isArray);
+    let food = rawFood ? readTypedSlots(rawFood, "food") : null;
+    let drinks = rawDrinks ? readTypedSlots(rawDrinks, "drinks") : null;
+    if (Array.isArray(raw.combatConsumables)) {
+      const mixed = mixedCombatSlots(raw.combatConsumables, supplyCategory);
+      if (!food || (!food.some(Boolean) && mixed.food.some(Boolean))) food = mixed.food;
+      if (!drinks || (!drinks.some(Boolean) && mixed.drinks.some(Boolean))) drinks = mixed.drinks;
     }
-    const combatRules = !isLoadout || raw.actionTypeHrid === "/action_types/combat";
+    const generalLoadout = isLoadout && raw.actionTypeHrid !== combatAction;
+    if (generalLoadout) {
+      if (food && !food.some(Boolean)) food = null;
+      if (drinks && !drinks.some(Boolean)) drinks = null;
+    }
+    const combatRules = !generalLoadout;
+    const abilityRules =
+      combatRules &&
+      (raw.abilityCombatTriggersMap ??
+        raw.abilityCombatTriggersDict ??
+        raw.combatAbilities?.abilityCombatTriggersMap ??
+        raw.triggerMap);
+    const supplyRules =
+      combatRules &&
+      (raw.consumableCombatTriggersMap ??
+        raw.consumableCombatTriggersDict ??
+        raw.combatConsumables?.consumableCombatTriggersMap ??
+        raw.triggerMap);
     const setup = readCombatSlots(
       Array.isArray(raw.equippedAbilities) && ((i) => bySlot.get(i)),
-      Array.isArray(raw.combatConsumables) && food,
-      Array.isArray(raw.combatConsumables) && drinks,
-      combatRules && raw.abilityCombatTriggersMap,
-      combatRules && raw.consumableCombatTriggersMap
+      food,
+      drinks,
+      abilityRules,
+      supplyRules
     );
     if (isLoadout) {
       if (!raw.hasLoadout || !["/action_types/combat", ""].includes(raw.actionTypeHrid)) return null;
@@ -1186,6 +1273,101 @@
     return { ...meta, player };
   }
 
+  function findMwiAccountState(host = location.hostname) {
+    const cleanHost = String(host || location.hostname || "")
+      .toLowerCase()
+      .replace(/^www\./, "");
+    const root = (pageWindow.document || document).getElementById("root");
+    const start =
+      root && Object.keys(root).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
+    const queue = start ? [root[start]] : [];
+    const seen = new Set();
+    let user = null;
+    let characters = null;
+    const pickUser = (obj) => {
+      const u = obj?.user;
+      if (
+        u &&
+        typeof u === "object" &&
+        Number.isSafeInteger(Number(u.id)) &&
+        Number(u.id) > 0 &&
+        typeof u.createdAt === "string" &&
+        u.createdAt.trim()
+      )
+        return u;
+      return null;
+    };
+    const pickChars = (obj) => {
+      for (const key of ["characters", "characterList", "accountCharacters"]) {
+        const list = obj?.[key];
+        if (!Array.isArray(list) || !list.length) continue;
+        const valid = list.filter(
+          (c) => c && typeof c === "object" && Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0
+        );
+        if (valid.length) return valid;
+      }
+      return null;
+    };
+    while (queue.length && seen.size < 2500 && (!user || !characters)) {
+      const f = queue.pop();
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      for (const bag of [f.stateNode?.state, f.stateNode?.props, f.memoizedProps, f.memoizedState]) {
+        if (!bag || typeof bag !== "object") continue;
+        if (!user) user = pickUser(bag);
+        if (!characters) characters = pickChars(bag);
+        if (bag.memoizedState && typeof bag.memoizedState === "object") {
+          if (!user) user = pickUser(bag.memoizedState);
+          if (!characters) characters = pickChars(bag.memoizedState);
+        }
+      }
+      queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
+    }
+    return user ? { host: cleanHost, user, characters } : null;
+  }
+
+  // Observe /characterSelect (or /v1/characters) to bind all characters on the same account.
+  async function plannerCharacterSelectProofs(host = location.hostname, fetchCharacters = globalThis.fetch) {
+    const account = findMwiAccountState(host);
+    if (!account?.user?.createdAt) return null;
+    const userId = Number(account.user.id);
+    let chars = Array.isArray(account.characters) ? account.characters : [];
+    if (!chars.length && fetchCharacters) {
+      const test = account.host.startsWith("test.");
+      const domain = account.host.replace(/^test\./, "");
+      const response = await fetchCharacters("https://" + (test ? "api-test." : "api.") + domain + "/v1/characters", {
+        credentials: "include"
+      });
+      if (response.ok) {
+        const body = await response.json();
+        if (Array.isArray(body?.characters)) chars = body.characters;
+      }
+    }
+    const valid = chars
+      .filter((c) => {
+        const id = Number(c?.id);
+        const uid = c?.userID ?? c?.userId;
+        return Number.isSafeInteger(id) && id > 0 && (!uid || Number(uid) === userId);
+      })
+      .slice(0, 4);
+    if (!valid.length) return null;
+    const state = { user: account.user };
+    const accountProof = computeOwnerProof(account.host, state, { id: Number(valid[0].id), userID: userId }, true);
+    if (!accountProof) return null;
+    const proofs = Object.fromEntries(
+      valid
+        .map((c) => [Number(c.id), computeOwnerProof(account.host, state, { id: Number(c.id), userID: userId })])
+        .filter(([, proof]) => Boolean(proof))
+    );
+    if (!Object.keys(proofs).length) return null;
+    return {
+      accountProof,
+      proofs,
+      env: account.host.startsWith("test.") ? "test" : "live",
+      characterIds: Object.keys(proofs).map(Number)
+    };
+  }
+
   // Only the game's own character-selection endpoint is used for legacy account verification.
   async function plannerSiblingProofs(game, fetchCharacters = globalThis.fetch) {
     if (!fetchCharacters || !game.state.user?.createdAt) return {};
@@ -1218,20 +1400,37 @@
       characterAchievements: p.achievements?.map((a) => ({ ...a, isCompleted: a.completed })),
       wearableItemMap:
         p.equipment && Object.fromEntries(p.equipment.map((i) => [i.slotHrid, { ...i, itemLocationHrid: i.slotHrid }])),
-      characterHouseRoomMap: p.houseRooms && Object.fromEntries(p.houseRooms.map((r) => [r.roomHrid, r.level]))
+      characterHouseRoomMap: p.houseRooms && Object.fromEntries(p.houseRooms.map((r) => [r.roomHrid, r.level])),
+      guildBuffLevelMap: p.guildBuffLevelMap ?? p.guildBuffs ?? row.guildBuffLevelMap,
+      combatConsumables: p.combatConsumables ?? row.combatConsumables,
+      foodItemHrids: p.foodItemHrids ?? row.foodItemHrids,
+      drinkItemHrids: p.drinkItemHrids ?? row.drinkItemHrids,
+      actionTypeFoodSlotsMap: p.actionTypeFoodSlotsMap ?? row.actionTypeFoodSlotsMap,
+      actionTypeDrinkSlotsMap: p.actionTypeDrinkSlotsMap ?? row.actionTypeDrinkSlotsMap,
+      abilityCombatTriggersMap: p.abilityCombatTriggersMap ?? row.abilityCombatTriggersMap,
+      consumableCombatTriggersMap: p.consumableCombatTriggersMap ?? row.consumableCombatTriggersMap,
+      triggerMap: p.triggerMap ?? row.triggerMap
     };
     return readFragment(game, raw, false, observedAt);
   }
 
   async function readPlannerInviteViews(game, idb, readFragment = globalThis.MwiPlannerViewedFragment) {
     const dbName = "mwi-guild-invite-tracker";
-    if (!idb?.databases || !(await idb.databases()).some((db) => db.name === dbName)) return [];
+    if (!idb?.databases) return [];
     const namespace = location.hostname.toLowerCase() + "|character:" + game.character.id;
     return new Promise((resolve) => {
       let db,
+        tx,
         settled = false;
       const latest = new Map();
-      const timer = setTimeout(finish, 8000);
+      const timer = setTimeout(() => {
+        try {
+          tx?.abort();
+        } catch {
+          /* Already completed. */
+        }
+        finish();
+      }, 3000);
       function finish() {
         if (settled) return;
         settled = true;
@@ -1239,39 +1438,49 @@
         db?.close();
         resolve([...latest.values()]);
       }
-      const open = idb.open(dbName);
-      open.onupgradeneeded = () => open.transaction.abort();
-      open.onerror = finish;
-      open.onsuccess = () => {
-        db = open.result;
-        if (settled) {
-          db.close();
-          return;
-        }
-        clearTimeout(timer);
+      function readCursor() {
         if (!db.objectStoreNames.contains("profileObservations")) return finish();
-        const tx = db.transaction("profileObservations", "readonly");
+        tx = db.transaction("profileObservations", "readonly");
         tx.oncomplete = tx.onerror = tx.onabort = finish;
         const store = tx.objectStore("profileObservations");
-        if (!store.indexNames.contains("namespace_viewed")) return;
+        if (!store.indexNames.contains("namespace_viewed")) return finish();
         const range = IDBKeyRange.bound([namespace, ""], [namespace, []]);
         const cursor = store.index("namespace_viewed").openCursor(range);
         cursor.onsuccess = () => {
           const entry = cursor.result;
-          if (!entry) return;
+          if (settled || !entry) return;
           try {
             const fragment = plannerInviteFragment(game, entry.value, readFragment);
             if (fragment) {
-              // This index visits stored ISO timestamps in order. Keep fields missing from later partial views.
+              // The index visits ISO timestamps in order. Refresh the insertion order along with the fields.
               fragment.player = { ...latest.get(fragment.characterId)?.player, ...fragment.player };
+              latest.delete(fragment.characterId);
               latest.set(fragment.characterId, fragment);
             }
           } catch {
-            /* Skip one malformed old observation and continue with the next. */
+            /* Skip one malformed old observation. */
           }
           entry.continue();
         };
-      };
+      }
+      Promise.resolve()
+        .then(() => idb.databases())
+        .then((names) => {
+          if (settled || !names.some((entry) => entry.name === dbName)) return finish();
+          const open = idb.open(dbName);
+          open.onupgradeneeded = () => open.transaction.abort();
+          open.onerror = finish;
+          open.onsuccess = () => {
+            db = open.result;
+            if (settled) return db.close();
+            try {
+              readCursor();
+            } catch {
+              finish();
+            }
+          };
+        })
+        .catch(finish);
     });
   }
 
@@ -1280,7 +1489,7 @@
     if (readerOptions) return readerOptions;
     const itemKinds = Object.create(null),
       supplyFields = Object.create(null);
-    for (const id of "/items/alchemy_tea /items/apple_gummy /items/apple_yogurt /items/artisan_tea /items/attack_coffee /items/blackberry_cake /items/blackberry_donut /items/blessed_tea /items/blueberry_cake /items/blueberry_donut /items/brewing_tea /items/catalytic_tea /items/channeling_coffee /items/cheesesmithing_tea /items/cooking_tea /items/crafting_tea /items/critical_coffee /items/cupcake /items/defense_coffee /items/donut /items/dragon_fruit_gummy /items/dragon_fruit_yogurt /items/efficiency_tea /items/enhancing_tea /items/foraging_tea /items/gathering_tea /items/gourmet_tea /items/gummy /items/intelligence_coffee /items/lucky_coffee /items/magic_coffee /items/marsberry_cake /items/marsberry_donut /items/melee_coffee /items/milking_tea /items/mooberry_cake /items/mooberry_donut /items/orange_gummy /items/orange_yogurt /items/peach_gummy /items/peach_yogurt /items/plum_gummy /items/plum_yogurt /items/processing_tea /items/ranged_coffee /items/seal_of_action_speed /items/seal_of_attack_speed /items/seal_of_cast_speed /items/seal_of_combat_drop /items/seal_of_critical_rate /items/seal_of_damage /items/seal_of_efficiency /items/seal_of_gathering /items/seal_of_gourmet /items/seal_of_processing /items/seal_of_rare_find /items/seal_of_wisdom /items/spaceberry_cake /items/spaceberry_donut /items/stamina_coffee /items/star_fruit_gummy /items/star_fruit_yogurt /items/strawberry_cake /items/strawberry_donut /items/super_alchemy_tea /items/super_attack_coffee /items/super_brewing_tea /items/super_cheesesmithing_tea /items/super_cooking_tea /items/super_crafting_tea /items/super_defense_coffee /items/super_enhancing_tea /items/super_foraging_tea /items/super_intelligence_coffee /items/super_magic_coffee /items/super_melee_coffee /items/super_milking_tea /items/super_ranged_coffee /items/super_stamina_coffee /items/super_tailoring_tea /items/super_woodcutting_tea /items/swiftness_coffee /items/tailoring_tea /items/ultra_alchemy_tea /items/ultra_attack_coffee /items/ultra_brewing_tea /items/ultra_cheesesmithing_tea /items/ultra_cooking_tea /items/ultra_crafting_tea /items/ultra_defense_coffee /items/ultra_enhancing_tea /items/ultra_foraging_tea /items/ultra_intelligence_coffee /items/ultra_magic_coffee /items/ultra_melee_coffee /items/ultra_milking_tea /items/ultra_ranged_coffee /items/ultra_stamina_coffee /items/ultra_tailoring_tea /items/ultra_woodcutting_tea /items/wisdom_coffee /items/wisdom_tea /items/woodcutting_tea /items/yogurt".split(
+    for (const id of "/items/apple_gummy /items/apple_yogurt /items/attack_coffee /items/blackberry_cake /items/blackberry_donut /items/blueberry_cake /items/blueberry_donut /items/channeling_coffee /items/critical_coffee /items/cupcake /items/defense_coffee /items/donut /items/dragon_fruit_gummy /items/dragon_fruit_yogurt /items/gummy /items/intelligence_coffee /items/lucky_coffee /items/magic_coffee /items/marsberry_cake /items/marsberry_donut /items/melee_coffee /items/mooberry_cake /items/mooberry_donut /items/orange_gummy /items/orange_yogurt /items/peach_gummy /items/peach_yogurt /items/plum_gummy /items/plum_yogurt /items/ranged_coffee /items/seal_of_attack_speed /items/seal_of_cast_speed /items/seal_of_combat_drop /items/seal_of_critical_rate /items/seal_of_damage /items/seal_of_rare_find /items/seal_of_wisdom /items/spaceberry_cake /items/spaceberry_donut /items/stamina_coffee /items/star_fruit_gummy /items/star_fruit_yogurt /items/strawberry_cake /items/strawberry_donut /items/super_attack_coffee /items/super_defense_coffee /items/super_intelligence_coffee /items/super_magic_coffee /items/super_melee_coffee /items/super_ranged_coffee /items/super_stamina_coffee /items/swiftness_coffee /items/ultra_attack_coffee /items/ultra_defense_coffee /items/ultra_intelligence_coffee /items/ultra_magic_coffee /items/ultra_melee_coffee /items/ultra_ranged_coffee /items/ultra_stamina_coffee /items/wisdom_coffee /items/yogurt".split(
       " "
     ))
       itemKinds[id] = "consumable";
@@ -1301,7 +1510,7 @@
   }
   globalThis.MwiPlannerViewedFragment = (game, raw, loadout, at) =>
     plannerViewedFragment(game, raw, loadout, at, linkReaderOptions());
-  globalThis.MwiPlannerCaptureForLink = async function () {
+  function captureStableLinkGame() {
     const game = findMwiGameState();
     const chosen = new URLSearchParams(location.search).get("characterId");
     const userId = game.character.userID ?? game.character.userId;
@@ -1314,6 +1523,15 @@
     }
     const snapshot = capturePlannerCharacterMinimized(undefined, linkReaderOptions().itemKinds, true, game);
     delete snapshot.consumableStock;
+    return { game, snapshot };
+  }
+  globalThis.MwiPlannerCaptureSnapshotSync = function () {
+    const { snapshot } = captureStableLinkGame();
+    delete snapshot.accountProof;
+    return snapshot;
+  };
+  globalThis.MwiPlannerCaptureForLink = async function () {
+    const { game, snapshot } = captureStableLinkGame();
     let teammate;
     try {
       teammate = captureViewedPlannerTeammate(game);
@@ -1326,7 +1544,12 @@
       const current = plannerCurrentParty(game);
       const ownerKey = (game.host.startsWith("test.") ? "test:" : "live:") + game.character.id;
       const members = current.members.map((row) => {
-        const member = { characterId: row.characterId, name: row.name };
+        const member = {
+          characterId: row.characterId,
+          name: row.name,
+          loadoutId: row.loadoutId,
+          expectsSelectedLoadout: row.loadoutId > 0
+        };
         if (teammate?.characterId === row.characterId && (!row.name || row.name === teammate.name)) {
           if (teammate.player) member.profile = teammate;
           if (teammate.preset)
@@ -1337,7 +1560,14 @@
         }
         return member;
       });
-      party = { ownerKey, id: current.id, observedAt: Date.now(), members };
+      party = {
+        ownerKey,
+        id: current.id,
+        observedAt: Date.now(),
+        members,
+        actionHrid: current.actionHrid,
+        difficultyTier: current.difficultyTier
+      };
     }
     // The guild reader only returns minimized records belonging to this character.
     try {

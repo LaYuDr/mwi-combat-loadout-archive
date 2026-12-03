@@ -115,3 +115,46 @@ test("virtual share and backup import fall back to loadoutName and snapshot.raw.
     entries: [{ board: null, loadoutName: "长".repeat(61), snapshot }]
   })), /1–60/);
 });
+
+test("tagged virtual shares and batch entries preserve the destination slots on replacement and adoption", async () => {
+  const { app, adopted } = harness(), V = app.Virtual;
+  vm.runInNewContext(fs.readFileSync(require.resolve("../virtual_editor.js"), "utf8"), { MWILoadoutScenes: app });
+  const draft = app.VirtualDraft, title = "自选名", badge = "/item_locations/trinket";
+  const local = draft.empty();
+  const back = "/item_locations/back";
+  local.raw.wearableMap[back] = "0::/item_locations/back::/items/cape::3";
+  const charm = "/item_locations/charm";
+  local.raw.wearableMap[charm] = "0::/item_locations/charm::/items/expert_ranged_charm::4";
+  local.raw.wearableMap[badge] = "0::/item_locations/trinket::/items/task_badge::3";
+  local.raw.foodItemHrids[0] = "/items/yogurt"; local.raw.drinkItemHrids[0] = "/items/coffee";
+  const tagged = draft.empty(); tagged.raw.loadoutTag = "【迷宫】";
+  tagged.raw.abilityMap = { 1: "/abilities/shot" };
+  const imported = draft.parse(draft.share({ name: title, snapshot: tagged }));
+  assert.equal(imported.snapshot.raw.loadoutTag, tagged.raw.loadoutTag);
+  const assertSlots = (actual, expected) => {
+    assert.deepEqual(actual.foodItemHrids, expected.foodItemHrids);
+    assert.deepEqual(actual.drinkItemHrids, expected.drinkItemHrids);
+    assert.equal(actual.wearableMap[back], expected.wearableMap[back]);
+    assert.equal(actual.wearableMap[charm], expected.wearableMap[charm]);
+    assert.equal(actual.wearableMap[badge], expected.wearableMap[badge]);
+  };
+  const original = await V.save(71, title, local);
+  const saved = await V.save(71, title, imported.snapshot, original, { fromShare: true });
+  assertSlots(saved.scenes[0].snapshot.raw, local.raw);
+  tagged.raw.abilityMap[1] = "/abilities/heal";
+  const text = V.exportBackup([{ scenes: [{ name: title, snapshot: tagged }] }]);
+  const result = await V.importBackup(71, text, [saved]);
+  assert.equal(result.overwritten, 1);
+  assert.equal((await V.importBackup(71, text)).skipped, 1);
+  const [entry] = await V.list(71);
+  assertSlots(entry.scenes[0].snapshot.raw, local.raw);
+  const native = structuredClone(local.raw);
+  native.foodItemHrids = []; native.drinkItemHrids = ["/items/tea"]; native.wearableMap[badge] = null;
+  delete native.wearableMap[charm];
+  native.wearableMap[back] = "71::/item_locations/back::/items/other_cape::7";
+  const shared = draft.parse(draft.share(entry.scenes[0]));
+  await V.adopt(71, shared, native, "再次改名");
+  assertSlots(adopted[0].ctx.raw, native);
+  assert.equal(adopted[0].ctx.raw.loadoutTag, "【迷宫】");
+  assert.equal(adopted[0].ctx.raw.abilityMap[1], "/abilities/heal");
+});

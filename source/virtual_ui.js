@@ -397,7 +397,7 @@
             }
           } else {
             const scene = app.VirtualDraft.parse(text);
-            await app.Virtual.save(this.props.owner, scene.name, scene.snapshot, expected);
+            await app.Virtual.save(this.props.owner, scene.name, scene.snapshot, expected, { fromShare: true });
             await this.reload();
             if (this.alive) this.setState({ importOpen: false, importText: "", importOverwrite: null, notice: "", noticeError: false });
           }

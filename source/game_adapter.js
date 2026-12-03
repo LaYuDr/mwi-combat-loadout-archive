@@ -563,19 +563,38 @@
     }
     return Number.isSafeInteger(character) && character > 0 ? { character } : null;
   }
-  function currentCharacterName(ctx) {
-    const expected = ctx?.props?.characterInfo?.characterID;
-    if (!Number.isSafeInteger(expected) || expected <= 0) return "";
+  function gamePageState(expected) {
+    if (!Number.isSafeInteger(expected) || expected <= 0) return null;
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
     for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
       const state = fiber.stateNode?.state;
       if (state?.characterItemMap && state.character) {
-        if (state.isLoading || state.isFullDisconnected || state.character.id !== expected) return "";
-        return typeof state.character.name === "string" ? state.character.name : "";
+        if (state.isLoading || state.isFullDisconnected || state.character.id !== expected) return null;
+        return state;
       }
     }
-    return "";
+    return null;
   }
-  app.Adapter = Object.freeze({ currentCharacterName, characterContext, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
+  function currentCharacterName(ctx) {
+    const state = gamePageState(ctx?.props?.characterInfo?.characterID);
+    return typeof state?.character?.name === "string" ? state.character.name : "";
+  }
+  const LABYRINTH_MONSTER_TAILS = [
+    "shadow_archer", "pyre_hunter", "frost_sniper", "siren", "salamander",
+    "dryad", "giant_scorpion", "giant_mantis", "cyclops", "mimic"
+  ];
+  function labyrinthLoadoutBindings(expectedCharacterId) {
+    const state = gamePageState(expectedCharacterId);
+    const setting = state?.characterSetting;
+    const bindings = {};
+    if (!setting || typeof setting !== "object") return bindings;
+    for (const tail of LABYRINTH_MONSTER_TAILS) {
+      const suffix = tail.split("_").map(part => part ? part[0].toUpperCase() + part.slice(1) : "").join("");
+      const id = Number(setting["labyrinthLoadout" + suffix] || 0);
+      if (Number.isSafeInteger(id) && id > 0) bindings["/monsters/" + tail] = id;
+    }
+    return bindings;
+  }
+  app.Adapter = Object.freeze({ currentCharacterName, characterContext, labyrinthLoadoutBindings, current, describe, target, pickerTargets, pickerGuidance, actionContexts, visibleLoadoutPanel, loadoutController });
 })(globalThis);

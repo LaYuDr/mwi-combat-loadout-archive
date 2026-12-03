@@ -331,6 +331,309 @@
     };
   }
 
+  function makeBatchImportPanel(React) {
+    const h = React.createElement;
+    return class LabyrinthBatchPanel extends React.Component {
+      state = {
+        mode: "loading", // loading | input | preview
+        inputText: "",
+        hint: "",
+        error: "",
+        busy: false,
+        items: [],
+        scenesByParent: new Map()
+      };
+      componentDidMount() {
+        this.alive = true;
+        this.startAutoRead();
+      }
+      componentWillUnmount() {
+        this.alive = false;
+      }
+      componentDidUpdate(prev) {
+        if (prev.owner !== this.props.owner) {
+          this.props.onClose?.();
+          return;
+        }
+        if (prev.openToken !== this.props.openToken) {
+          this.startAutoRead();
+        }
+      }
+      combatLoadouts() {
+        return Object.values(this.props.nativeProps?.characterLoadoutDict || {})
+          .filter(lo => lo && lo.actionTypeHrid === "/action_types/combat" && Number.isSafeInteger(lo.id) && lo.id > 0);
+      }
+      ownerKey() {
+        return `${root.location?.origin || ""}|${this.props.owner}`;
+      }
+      async startAutoRead() {
+        const combat = this.combatLoadouts();
+        if (!combat.length) {
+          this.setState({ mode: "input", items: [], inputText: "", hint: "", error: "当前角色没有战斗原生配装，请先新建至少一套战斗配装。" });
+          return;
+        }
+        this.setState({ mode: "loading", error: "", hint: "", items: [], inputText: "" });
+        let clipText = "";
+        let clipReason = "";
+        if (typeof navigator?.clipboard?.readText === "function") {
+          try {
+            clipText = await navigator.clipboard.readText();
+            if (!clipText || !clipText.trim()) clipReason = "剪贴板为空，请粘贴导出内容或选择 .json 文件。";
+          } catch (_) {
+            clipReason = "未能自动读取剪贴板，请直接粘贴导出内容或选择 .json 文件。";
+          }
+        } else {
+          clipReason = "当前环境不支持自动读取剪贴板，请粘贴导出内容或选择 .json 文件。";
+        }
+        if (!this.alive) return;
+        if (clipText && clipText.trim()) {
+          const ok = await this.parseAndPreview(clipText, { silentFallback: true });
+          if (ok || !this.alive) return;
+          this.setState({
+            mode: "input",
+            inputText: "",
+            hint: "剪贴板中不是迷宫一键导入包，请粘贴内容或选择 .json 文件。",
+            error: ""
+          });
+          return;
+        }
+        this.setState({ mode: "input", inputText: "", hint: clipReason, error: "" });
+      }
+      async parseAndPreview(text, { silentFallback = false } = {}) {
+        const Batch = app.LabyrinthBatch;
+        if (!Batch) {
+          if (!silentFallback) this.setState({ error: "一键导入模块未就绪，请刷新游戏。" });
+          return false;
+        }
+        let entries;
+        try {
+          entries = Batch.parseBundle(text);
+        } catch (error) {
+          if (!silentFallback) this.setState({ error: error.message });
+          return false;
+        }
+        try {
+          const scenesByParent = await app.Store.listByOwner(this.ownerKey());
+          if (!this.alive) return false;
+          const bindings = app.Adapter.labyrinthLoadoutBindings?.(this.props.owner) || {};
+          const items = Batch.planMatches({
+            entries,
+            characterId: this.props.owner,
+            combatLoadouts: this.combatLoadouts(),
+            bindings,
+            scenesByParent
+          });
+          this.setState({ mode: "preview", items, scenesByParent, error: "", hint: "" });
+          return true;
+        } catch (error) {
+          if (!this.alive) return false;
+          this.setState({ mode: "input", error: error.message || "读取现有子方案失败。" });
+          return false;
+        }
+      }
+      handleTargetChange = (rowId, nextIdRaw) => {
+        const nextId = nextIdRaw ? Number(nextIdRaw) : null;
+        const combatLoadoutById = new Map(this.combatLoadouts().map(lo => [lo.id, lo]));
+        this.setState(prev => ({
+          error: "",
+          items: prev.items.map(item => {
+            if (item.id !== rowId) return item;
+            const evaluated = app.LabyrinthBatch.evaluateItem(item, nextId, {
+              characterId: this.props.owner,
+              combatLoadoutById,
+              scenesByParent: prev.scenesByParent
+            });
+            return { ...item, ...evaluated, checked: evaluated.defaultChecked };
+          })
+        }));
+      };
+      handleToggle = (rowId, checked) => {
+        this.setState(prev => ({
+          error: "",
+          items: prev.items.map(item => (item.id === rowId ? { ...item, checked } : item))
+        }));
+      };
+      handleFileChange = async event => {
+        const input = event.target;
+        const file = input.files?.[0];
+        input.value = "";
+        if (!file) return;
+        if (file.size > 5000000) {
+          this.setState({ error: "文件超过 5 MB，未读取。" });
+          return;
+        }
+        try {
+          const text = await file.text();
+          if (!this.alive) return;
+          this.setState({ inputText: text, error: "" });
+          await this.parseAndPreview(text);
+        } catch (_) {
+          if (this.alive) this.setState({ error: "无法读取所选文件，请重试。" });
+        }
+      };
+      handleCommit = async () => {
+        if (this.state.busy) return;
+        this.setState({ busy: true, error: "" });
+        try {
+          const combatLoadoutById = new Map(this.combatLoadouts().map(lo => [lo.id, lo]));
+          const result = await app.LabyrinthBatch.applyPlan({
+            owner: this.ownerKey(),
+            characterId: this.props.owner,
+            items: this.state.items,
+            combatLoadoutById
+          });
+          if (!this.alive) return;
+          this.props.onImported?.(result);
+        } catch (error) {
+          if (this.alive) this.setState({ error: error.message || "一键导入失败，请重试。" });
+        } finally {
+          if (this.alive) this.setState({ busy: false });
+        }
+      };
+      render() {
+        const { mode, inputText, hint, error, busy, items } = this.state;
+        const combat = this.combatLoadouts();
+        const conflicts = mode === "preview" ? app.LabyrinthBatch.findCheckedConflicts(items) : new Set();
+        const checkedItems = items.filter(item => item.checked);
+        const replaceCount = checkedItems.filter(item => item.status === "replace").length;
+        const createCount = checkedItems.filter(item => item.status === "create").length;
+        const unchangedCount = items.filter(item => item.status === "unchanged").length;
+
+        const summaryParts = [];
+        if (replaceCount) summaryParts.push(`将替换 ${replaceCount} 项`);
+        if (createCount) summaryParts.push(`将新建 ${createCount} 项`);
+        if (unchangedCount) summaryParts.push(`已一致 ${unchangedCount} 项`);
+        const summaryText = conflicts.size
+          ? "存在多个勾选项指向同一配装的同名子方案，请调整后再导入。"
+          : summaryParts.length ? summaryParts.join(" · ") : "未勾选要导入的子方案";
+
+        return h("section", {
+          className: "mwi-lab-import-panel",
+          "data-mwi-lab-batch-panel": "",
+          "aria-label": "迷宫子方案一键导入"
+        },
+          h("div", { className: "mwi-lab-import-head" },
+            h("strong", { className: "mwi-lab-import-title" }, "一键导入迷宫子方案"),
+            h("div", { className: "mwi-lab-import-head-actions" },
+              mode === "preview" && h("button", {
+                type: "button",
+                className: "mwi-overview-button mwi-overview-ghost-btn",
+                disabled: busy,
+                onClick: () => this.setState({ mode: "input", error: "", hint: "可粘贴新的导出内容或选择 .json 文件。" })
+              }, "重选来源"),
+              h("button", {
+                type: "button",
+                className: "mwi-overview-button mwi-overview-icon-btn mwi-overview-ghost-btn",
+                "aria-label": "关闭一键导入",
+                title: "关闭",
+                disabled: busy,
+                onClick: () => this.props.onClose?.()
+              }, "×"))),
+
+          mode === "loading" && h("p", { className: "mwi-lab-import-hint", role: "status" }, "正在读取剪贴板…"),
+
+          mode === "input" && h("div", { className: "mwi-lab-import-input-box" },
+            hint && h("p", { className: "mwi-lab-import-hint" }, hint),
+            h("textarea", {
+              className: "mwi-lab-import-textarea",
+              rows: 3,
+              spellCheck: false,
+              placeholder: "粘贴规划网站迷宫「一键导出」的内容，或点下方选择 .json 文件",
+              value: inputText,
+              disabled: busy,
+              onChange: e => this.setState({ inputText: e.target.value, error: "" })
+            }),
+            h("div", { className: "mwi-lab-import-actions" },
+              h("label", { className: "mwi-overview-button mwi-overview-ghost-btn mwi-lab-import-file-btn" },
+                "选择文件",
+                h("input", {
+                  type: "file",
+                  accept: ".json,application/json",
+                  hidden: true,
+                  disabled: busy,
+                  onChange: this.handleFileChange
+                })),
+              h("div", { className: "mwi-lab-import-actions-right" },
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-ghost-btn",
+                  disabled: busy,
+                  onClick: () => this.props.onClose?.()
+                }, "取消"),
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-primary",
+                  disabled: busy || !inputText.trim(),
+                  onClick: () => this.parseAndPreview(inputText)
+                }, "解析预览")))),
+
+          mode === "preview" && h("div", { className: "mwi-lab-import-preview" },
+            h("ul", { className: "mwi-lab-import-list", "aria-label": "自动匹配预览" },
+              items.map(item => {
+                const canCheck = item.status === "replace" || item.status === "create" || item.status === "unchanged";
+                const isConflict = item.checked && item.targetLoadoutId && conflicts.has(`${item.targetLoadoutId}\0${item.name}`);
+                const badgeClass = isConflict
+                  ? "is-danger"
+                  : item.status === "replace" ? "is-replace"
+                    : item.status === "create" ? "is-create"
+                      : item.status === "unchanged" ? "is-unchanged"
+                        : item.status === "unmatched" ? "is-warn" : "is-danger";
+                const badgeText = isConflict ? "重复冲突" : item.statusText;
+                const monsterSub = item.monsterNames?.length ? item.monsterNames.join("/") : "";
+                const showMonsterSub = monsterSub && !item.name.includes(monsterSub);
+                return h("li", {
+                  key: item.id,
+                  className: "mwi-lab-import-row" + (!item.checked ? " is-unchecked" : "")
+                },
+                  h("input", {
+                    type: "checkbox",
+                    className: "mwi-lab-import-check",
+                    "aria-label": `导入 ${item.name}`,
+                    checked: Boolean(item.checked),
+                    disabled: busy || !canCheck,
+                    onChange: e => this.handleToggle(item.id, e.target.checked)
+                  }),
+                  h("div", { className: "mwi-lab-import-name-col" },
+                    h("span", { className: "mwi-lab-import-name", title: item.name }, item.name),
+                    showMonsterSub && h("span", { className: "mwi-lab-import-monsters" }, monsterSub)),
+                  h("select", {
+                    className: "mwi-lab-import-select",
+                    "aria-label": `${item.name} 的目标原生配装`,
+                    value: item.targetLoadoutId ? String(item.targetLoadoutId) : "",
+                    disabled: busy,
+                    onChange: e => this.handleTargetChange(item.id, e.target.value)
+                  },
+                    h("option", { value: "" }, "选择目标战斗配装…"),
+                    combat.map(lo => h("option", { key: lo.id, value: String(lo.id) }, lo.name))),
+                  h("span", {
+                    className: `mwi-lab-import-status ${badgeClass}`,
+                    title: item.error || badgeText
+                  }, badgeText));
+              })),
+            h("div", { className: "mwi-lab-import-footer" },
+              h("span", {
+                className: "mwi-lab-import-summary" + (conflicts.size ? " is-danger" : ""),
+                role: "status"
+              }, summaryText),
+              h("div", { className: "mwi-lab-import-actions-right" },
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-ghost-btn",
+                  disabled: busy,
+                  onClick: () => this.props.onClose?.()
+                }, "取消"),
+                h("button", {
+                  type: "button",
+                  className: "mwi-overview-button mwi-overview-primary",
+                  disabled: busy || !checkedItems.length || conflicts.size > 0,
+                  onClick: this.handleCommit
+                }, busy ? "导入中…" : `确认导入 (${checkedItems.length})`)))),
+
+          error && h("p", { className: "mwi-lab-import-error", role: "alert" }, error));
+      }
+    };
+  }
+
   function install(controller, panel, { React, codec, sprites }) {
     if (!(controller instanceof React.Component) || typeof controller.renderLoadout !== "function" ||
         typeof controller.renderMainView !== "function" || typeof controller.forceUpdate !== "function")
@@ -339,10 +642,12 @@
     const SceneCount = makeSceneCount(React);
     const countTracker = createCountTracker();
     const VirtualPanel = app.makeVirtualPanel?.(React, app.makeVirtualPreview?.(React, controller.constructor));
+    const BatchImportPanel = app.LabyrinthBatch ? makeBatchImportPanel(React) : null;
     const Card = makeCard(React, controller.constructor, SceneCount);
     const mounted = { panel, requirements: readRequirements(codec) };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
     let filterQuery = "", filterType = "all";
+    let batchImportOpen = false, batchImportToken = 0, batchImportToast = "", batchImportToastTimer = null;
     const h = React.createElement;
 
     function changeCollapsed(owner, change) {
@@ -404,6 +709,8 @@
         collapseSaveFailed = false;
         filterQuery = "";
         filterType = "all";
+        batchImportOpen = false;
+        batchImportToast = "";
       }
       const cards = rows.map(row => {
         const id = row.props?.["data-loadout-id"], loadout = props.characterLoadoutDict[id];
@@ -511,12 +818,59 @@
         })
       }, allCollapsed ? "全部展开" : "全部收起");
 
+      const batchImportBtn = BatchImportPanel && h("button", {
+        key: "mwi-overview-lab-import",
+        type: "button",
+        className: "mwi-overview-button" + (batchImportOpen ? " mwi-overview-scenes-active" : ""),
+        "aria-expanded": batchImportOpen,
+        onClick: () => {
+          batchImportOpen = !batchImportOpen;
+          if (batchImportOpen) {
+            batchImportToken++;
+            batchImportToast = "";
+          }
+          controller.forceUpdate();
+        }
+      }, "一键导入");
+
       const toolbar = h("div", { key: "mwi-overview-toolbar", className: "mwi-overview-toolbar" },
         segmented,
         filterControls,
         h("div", { className: "mwi-overview-toolbar-right" },
+          batchImportBtn,
           toggleAll),
         showGrid && collapseSaveFailed && h("span", { className: "mwi-overview-toolbar-note", role: "status" }, "折叠状态未能保存，刷新后可能恢复之前的状态。"));
+
+      const batchDrawer = batchImportOpen && BatchImportPanel && h(BatchImportPanel, {
+        key: `lab-batch-${owner}`,
+        owner,
+        nativeProps: props,
+        openToken: batchImportToken,
+        onClose: () => {
+          batchImportOpen = false;
+          controller.forceUpdate();
+        },
+        onImported: result => {
+          batchImportOpen = false;
+          const parts = [];
+          if (result.replaced) parts.push(`替换 ${result.replaced} 项`);
+          if (result.created) parts.push(`新建 ${result.created} 项`);
+          if (result.skipped) parts.push(`跳过 ${result.skipped} 项`);
+          batchImportToast = parts.length ? `一键导入完成：${parts.join("，")}` : "所有勾选项已一致，无需更新";
+          clearTimeout(batchImportToastTimer);
+          batchImportToastTimer = setTimeout(() => {
+            batchImportToast = "";
+            controller.forceUpdate();
+          }, 4200);
+          controller.forceUpdate();
+        }
+      });
+
+      const batchToastNode = !batchImportOpen && batchImportToast && h("p", {
+        key: "mwi-lab-import-toast",
+        className: "mwi-lab-import-toast",
+        role: "status"
+      }, batchImportToast);
 
       const gridContent = visibleCards.length
         ? h("div", { key: "mwi-overview-grid", [marker]: "" }, visibleCards)
@@ -528,7 +882,7 @@
             }, "清除筛选"));
 
       const mainChildren = children(React, main).flatMap(entry => !hasClass(entry, "characterLoadouts") ? [entry] : [toolbar,
-        showGrid ? gridContent : entry]);
+        batchDrawer, batchToastNode, showGrid ? gridContent : entry].filter(Boolean));
       if (VirtualPanel) {
         mainChildren.push(h(VirtualPanel, {
           key: "virtual-" + owner,

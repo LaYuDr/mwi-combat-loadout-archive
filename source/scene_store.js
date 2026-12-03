@@ -81,7 +81,12 @@
       if (!before || before.revision !== expected.revision) throw Error("这个子方案已在其他标签页更新，请重新读取后再操作。");
       const row = revise(before);
       if (action === "rename") { row.name = Core().name(value); unique(rows, row.name, row.id); }
-      else if (action === "snapshot") row.snapshot = Core().snapshot(ctx.raw);
+      else if (action === "snapshot") {
+        const raw = Core().isLabyrinthLoadout(before.snapshot.raw)
+          ? { ...ctx.raw, loadoutTag: before.snapshot.raw.loadoutTag } : ctx.raw;
+        if (Core().inheritsLabyrinthCape(before.snapshot.raw)) raw.keepCurrentCape = true;
+        row.snapshot = Core().snapshot(raw);
+      }
       else if (action === "remove") { row.removedAt = Date.now(); delete row.conflictOf; }
       else if (action === "restore") { unique(rows, row.name, row.id); row.removedAt = null; }
       else throw Error("无法识别的子方案操作。");
@@ -143,7 +148,109 @@
       tx.onabort = tx.onerror = () => reject(Error("无法读取子方案数量。"));
     });
   }
-  app.Store = Object.freeze({ counts, subscribe, list: scope => transaction(scope, "readonly", rows => rows), create, mutate, importBackup,
+  async function listByOwner(owner) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("scenes", "readonly"), store = tx.objectStore("scenes");
+      const request = store.getAll();
+      const result = new Map();
+      request.onsuccess = () => {
+        for (const row of request.result) {
+          if (row.owner === owner && !row.removedAt) {
+            if (!result.has(row.parentId)) result.set(row.parentId, []);
+            result.get(row.parentId).push(row);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = tx.onerror = () => reject(Error("无法读取已保存的子方案。"));
+    });
+  }
+  async function importBatch(owner, operations) {
+    if (!Array.isArray(operations) || !operations.length) {
+      return { replaced: 0, created: 0, skipped: 0, touchedScopes: [] };
+    }
+    const prepared = operations.map(op => {
+      const raw = Core().validate(op.raw);
+      const snapshot = Core().validateSnapshot(op.snapshot);
+      const title = Core().name(op.name);
+      if (snapshot.raw.id !== raw.id || (snapshot.raw.actionTypeHrid || "") !== (raw.actionTypeHrid || "")) {
+        throw Error(`配装「${raw.name}」与目标子方案类型不匹配，未导入。`);
+      }
+      return {
+        raw,
+        parentId: raw.id,
+        scope: `${owner}|${raw.id}`,
+        name: title,
+        snapshot,
+        expectedExistingId: op.expectedExistingId || null,
+        expectedExistingRevision: op.expectedExistingRevision || null
+      };
+    });
+    const seenKeys = new Set();
+    for (const op of prepared) {
+      const key = `${op.parentId}\0${op.name}`;
+      if (seenKeys.has(key)) throw Error(`同一配装「${op.raw.name}」下存在重复的子方案名称“${op.name}”，请先取消其中一项。`);
+      seenKeys.add(key);
+    }
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("scenes", "readwrite"), store = tx.objectStore("scenes");
+      const request = store.getAll();
+      let summary, error;
+      request.onsuccess = () => {
+        try {
+          const activeByParent = new Map();
+          for (const row of request.result) {
+            if (row.owner !== owner || row.removedAt) continue;
+            if (!activeByParent.has(row.parentId)) activeByParent.set(row.parentId, []);
+            activeByParent.get(row.parentId).push(row);
+          }
+          let replaced = 0, created = 0, skipped = 0;
+          const touchedScopes = new Set();
+          for (const op of prepared) {
+            const active = activeByParent.get(op.parentId) || [];
+            const matches = active.filter(row => row.name === op.name);
+            if (matches.length > 1) {
+              throw Error(`「${op.raw.name}」下有多个同名子方案“${op.name}”，请先改名后再导入。`);
+            }
+            const before = matches[0] || null;
+            if (before) {
+              if (op.expectedExistingId && (before.id !== op.expectedExistingId || before.revision !== op.expectedExistingRevision)) {
+                throw Error(`「${op.raw.name}」下的子方案“${op.name}”已变化，请重新预览后再导入。`);
+              }
+              if (Core().stable(before.snapshot) === Core().stable(op.snapshot)) {
+                skipped++;
+                continue;
+              }
+              const updated = { ...revise(before), snapshot: op.snapshot };
+              store.put(updated);
+              replaced++;
+              touchedScopes.add(op.scope);
+            } else {
+              if (op.expectedExistingId) {
+                throw Error(`「${op.raw.name}」下待替换的子方案“${op.name}”已变化，请重新预览后再导入。`);
+              }
+              const added = record({ owner, scope: op.scope, raw: op.raw }, op.name, op.snapshot.raw);
+              store.add(added);
+              created++;
+              touchedScopes.add(op.scope);
+            }
+          }
+          summary = { replaced, created, skipped, touchedScopes: [...touchedScopes] };
+        } catch (e) {
+          error = e;
+          tx.abort();
+        }
+      };
+      tx.oncomplete = () => {
+        for (const scope of summary.touchedScopes) notifyLocal(scope);
+        resolve(summary);
+      };
+      tx.onabort = tx.onerror = () => reject(error || Error("一键导入未能保存，原有子方案保持不变；请检查存储空间后重试。"));
+    });
+  }
+  app.Store = Object.freeze({ counts, listByOwner, importBatch, subscribe, list: scope => transaction(scope, "readonly", rows => rows), create, mutate, importBackup,
     exportBackup: (ctx, rows) => JSON.stringify({ format: "mwi-layu-loadout-scenes", schemaVersion: 1, scope: ctx.scope,
       scenes: rows.filter(row => !row.removedAt).map(({ name, snapshot }) => ({ name, snapshot })) }, null, 2) });
 })(globalThis);
