@@ -6264,6 +6264,7 @@
 
 // ---- planner-sidebar-link.js ----
 // Keep this module identical across the assistants so each script can run independently.
+/* global GM_setClipboard */
 (function () {
   "use strict";
 
@@ -6455,7 +6456,7 @@
           target.searchParams.delete("mwi_clip");
           link.href = target.href;
         }
-      }, 1000);
+      }, 5000);
     }
     return copied;
   }
