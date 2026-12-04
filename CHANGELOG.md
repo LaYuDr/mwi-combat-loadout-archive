@@ -1,10 +1,21 @@
 # Changelog
 
+## 0.2.26
+
+- 粉色入口自动检测网络，优先使用 layu.love，连接失败时切换到 layu.shapez.ltd；网络恢复后重新优先主站。
+- 保留入口目标页面与角色数据导入，并兼容客户端剪贴板导入。
+
 ## 0.2.23
 
 - 从游戏粉色入口打开规划助手时带入角色数据，并统计入口到站次数。
 
 All notable changes to this project are documented in this file.
+
+## [0.2.26] - 2026-12-04
+
+### Changed
+
+- Released the current verified source changes and regenerated userscript bundles.
 
 ## [0.2.25] - 2026-12-03
 
