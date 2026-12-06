@@ -11,7 +11,8 @@
   const markers = new Map(), pickerGuides = new Map();
   let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
-  let cachedDiffKey = "", cachedDiff = null, pickerFrame = 0;
+  let cachedDiffKey = "", cachedPlan = null, cachedItemMap = null, cachedAbilityMap = null, pickerFrame = 0;
+  let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-loadout-scenes") : null;
 
@@ -80,9 +81,15 @@
     for (const { host } of markers.values()) host.remove();
     markers.clear();
   }
+  function clearPendingApply() {
+    pendingApply = null;
+    clearInterval(applyPollTimer); applyPollTimer = null;
+    clearTimeout(applyTimeoutTimer); applyTimeoutTimer = null;
+  }
   function detach() {
     loading++;
     clearTimeout(messageTimer);
+    clearPendingApply();
     clearHighlights();
     mounted?.host.remove();
     mounted = null;
@@ -94,7 +101,9 @@
     confirmation = null;
     diffOpen = false;
     cachedDiffKey = "";
-    cachedDiff = null;
+    cachedPlan = null;
+    cachedItemMap = null;
+    cachedAbilityMap = null;
     if (pickerFrame) { cancelAnimationFrame(pickerFrame); pickerFrame = 0; }
   }
   function currentContext() {
@@ -296,14 +305,105 @@
       if (suppress) { suppress = false; event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
   }
-  function currentDiff(ctx, row) {
-    const itemDetails = app.Overview?.itemDetails?.() || null;
-    const key = `${ctx.scope}|${last}|${row.id}|${row.revision}|${itemDetails ? 1 : 0}`;
-    if (key !== cachedDiffKey || !cachedDiff) {
-      cachedDiff = Core.diff(ctx.raw, row.snapshot, { ignoreHarmlessEmpty: true, itemDetails });
+  function planOptions(ctx) {
+    const catalog = app.Overview?.clientData?.() || null;
+    return {
+      itemDetails: catalog?.items || app.Overview?.itemDetails?.() || null,
+      abilityDetails: catalog?.abilities || null,
+      comparatorDetails: catalog?.comparators || null,
+      characterItemMap: ctx.props?.characterItemMap instanceof Map ? ctx.props.characterItemMap : null,
+      characterAbilityMap: ctx.props?.characterAbilityMap instanceof Map ? ctx.props.characterAbilityMap : null,
+      characterSkillMap: ctx.props?.characterSkillMap instanceof Map ? ctx.props.characterSkillMap : null,
+      canUpdateSlot: typeof ctx.props?.updateLoadoutSlotHandler === "function",
+      canUpdateOptions: typeof ctx.props?.updateLoadoutHandler === "function"
+    };
+  }
+  function currentPlan(ctx, row) {
+    const options = planOptions(ctx);
+    const key = `${ctx.scope}|${last}|${row.id}|${row.revision}|${options.itemDetails ? 1 : 0}|${options.canUpdateSlot ? 1 : 0}|${options.canUpdateOptions ? 1 : 0}`;
+    if (key !== cachedDiffKey || !cachedPlan ||
+        cachedItemMap !== options.characterItemMap || cachedAbilityMap !== options.characterAbilityMap) {
+      cachedPlan = Core.planApply(ctx.raw, row.snapshot, options);
       cachedDiffKey = key;
+      cachedItemMap = options.characterItemMap;
+      cachedAbilityMap = options.characterAbilityMap;
     }
-    return cachedDiff;
+    return cachedPlan;
+  }
+  function currentDiff(ctx, row) {
+    return currentPlan(ctx, row).changes;
+  }
+  function describeStep(ctx, step) {
+    if (!step) return "";
+    if (step.kind === "setting") return `${step.label} → ${step.change.to ? "指定强化" : "最高强化"}`;
+    if (step.kind.endsWith("_trigger")) {
+      return `${step.label} → ${step.change.to.length ? `${step.change.to.length} 项条件` : "无附加条件"}`;
+    }
+    return `${step.label} → ${Adapter.describe(ctx, step.change, step.change.to)}`;
+  }
+  function applyNextStep() {
+    if (busy || failure || !mounted || pendingApply) return;
+    let fresh;
+    try { fresh = currentContext(); }
+    catch (error) { message(error.message, true); return; }
+    const row = selected();
+    if (!row) return;
+    cachedDiffKey = "";
+    let plan;
+    try { plan = currentPlan(fresh, row); }
+    catch (error) { message(error.message, true); return; }
+    const step = plan.nextStep;
+    if (!step) {
+      if (plan.blockedSteps.length) {
+        const first = plan.blockedSteps[0];
+        message(`${first.label}：${first.blockedReason}`, true);
+      }
+      render();
+      return;
+    }
+    const fingerprint = Core.stable(fresh.raw);
+    const scope = fresh.scope, rowId = row.id, stepLabel = describeStep(fresh, step);
+    pendingApply = { scope, rowId, stepKey: step.key, label: stepLabel, fingerprint, sentAt: Date.now() };
+    try {
+      if (step.call === "updateLoadout") {
+        if (typeof fresh.props?.updateLoadoutHandler !== "function") throw Error("当前页面暂不支持修改配装选项。");
+        fresh.props.updateLoadoutHandler(step.payload);
+      } else {
+        if (typeof fresh.props?.updateLoadoutSlotHandler !== "function") throw Error("当前页面暂不支持修改配装槽位。");
+        fresh.props.updateLoadoutSlotHandler(step.payload);
+      }
+    } catch (error) {
+      clearPendingApply();
+      message(error.message || "发送更换操作失败，请重试。", true);
+      render();
+      return;
+    }
+    try {
+      const after = Adapter.current();
+      if (after && after.scope === scope) {
+        const afterFingerprint = Core.stable(after.raw);
+        if (afterFingerprint !== fingerprint) {
+          clearPendingApply();
+          context = after;
+          last = afterFingerprint;
+          cachedDiffKey = "";
+          render();
+          return;
+        }
+      }
+    } catch (_) { /* Wait for normal tick. */ }
+    render();
+    applyPollTimer = setInterval(() => {
+      if (!pendingApply || !mounted) { clearPendingApply(); return; }
+      tick();
+    }, 80);
+    applyTimeoutTimer = setTimeout(() => {
+      if (!pendingApply || pendingApply.scope !== scope || pendingApply.stepKey !== step.key) return;
+      const failedLabel = pendingApply.label;
+      clearPendingApply();
+      message(`操作未生效（${failedLabel}），请检查库存或连接后重试。`, true);
+      render();
+    }, 2500);
   }
   function renderGuideNode(guide) {
     const attr = guide.kind === "trigger" ? "data-mwi-trigger-guide" : "data-mwi-picker-guide";
@@ -421,6 +521,7 @@
     else mounted.add.focus();
   }
   function stopComparison() {
+    clearPendingApply();
     selectedId = null;
     confirmation = null;
     diffOpen = false;
@@ -611,6 +712,14 @@
     stopDirect.append(svgIcon("close"));
     activeHead.append(diffToggle, stopDirect);
 
+    const applyBar = el("div", null, { class: "apply-bar", hidden: "" });
+    const applyButton = button("一键更换", applyNextStep, {
+      class: "compact-btn primary apply-btn",
+      title: "每次点击执行一项计划中的配装修改，连续点击即可逐项完成"
+    });
+    const applyHint = el("p", "", { class: "apply-hint", role: "status", "aria-live": "polite" });
+    applyBar.append(applyButton, applyHint);
+
     const activeActions = el("div", null, { class: "active-actions" });
     const activeLeft = el("div", null, { class: "active-actions-left" });
     const renameDirect = button("改名", () => requestAction("rename", selected()), { class: "compact-btn ghost-btn" });
@@ -631,9 +740,9 @@
     activeActions.append(activeLeft, activeRight);
 
     const differences = el("div", null, { id: "scene-differences", class: "diff-panel", hidden: "" });
-    const list = el("ol", null, { "aria-label": "需要手动修改的项目" });
+    const list = el("ol", null, { "aria-label": "需要修改的项目" });
     differences.append(list);
-    activeScene.append(activeHead, activeActions, differences);
+    activeScene.append(activeHead, applyBar, activeActions, differences);
 
     // Inline New Scene Form
     const form = el("form", null, { class: "editor", hidden: "" });
@@ -1030,6 +1139,7 @@
       choices, add, menu, menuContextGroup, menuTargetLabel, menuImportSolo,
       form, name, save, cancelNew, overwriteNote, resetBackupOverwrite,
       activeScene, diffToggle, activeDot, activeName, activeSep, summary, diffCaret, stopDirect,
+      applyBar, applyButton, applyHint,
       activeActions, renameDirect, removeDirect, cancelRemove, update, cancelUpdate,
       renameButton, remove, stop, undoButton, manage,
       importSoloButton, importForm, importName, importText, importChoice, changeImportMatch, chooseSoloFile, cancelImport, saveImport,
@@ -1121,6 +1231,7 @@
       if (!choice) {
         choice = button(entry.name, () => {
           if (selectedId === entry.id) { stopComparison(); return; }
+          clearPendingApply();
           selectedId = entry.id;
           confirmation = null;
           setMenu(false);
@@ -1220,6 +1331,7 @@
 
     if (failure) {
       clearHighlights();
+      ui.applyBar.hidden = true;
       ui.activeName.textContent = row ? row.name : "读取异常";
       ui.activeSep.hidden = false;
       ui.summary.textContent = "无法核对";
@@ -1232,16 +1344,18 @@
     }
     if (!row) {
       clearHighlights();
+      ui.applyBar.hidden = true;
       ui.summary.textContent = "";
       ui.diffToggle.removeAttribute("aria-label");
       setDiffOpen(false);
       return;
     }
 
-    let changes;
-    try { changes = currentDiff(context, row); }
+    let plan;
+    try { plan = currentPlan(context, row); }
     catch (error) {
       clearHighlights();
+      ui.applyBar.hidden = true;
       message(error.message, true);
       ui.activeName.textContent = row.name;
       ui.summary.textContent = "无法核对";
@@ -1252,6 +1366,8 @@
       return;
     }
 
+    const changes = plan.changes;
+    const blockedByChange = new Map(plan.blockedSteps.map(step => [step.change, step.blockedReason]));
     const missing = changes.filter(change => !Adapter.target(context, change)).length;
     ui.activeName.textContent = row.name;
     ui.activeSep.hidden = false;
@@ -1262,9 +1378,37 @@
     ui.diffCaret.hidden = !changes.length;
     ui.diffToggle.disabled = !changes.length;
 
+    const showApplyBar = changes.length > 0 && (plan.actionableCount > 0 || plan.blockedSteps.length > 0);
+    ui.applyBar.hidden = !showApplyBar;
+    if (showApplyBar) {
+      const inFlight = Boolean(pendingApply && pendingApply.scope === context.scope && pendingApply.rowId === row.id);
+      ui.applyButton.classList.toggle("is-pending", inFlight);
+      ui.applyButton.setAttribute("aria-busy", String(inFlight));
+      if (inFlight) {
+        ui.applyButton.disabled = busy;
+        ui.applyButton.textContent = `处理中…（余 ${plan.actionableCount} 步）`;
+        ui.applyHint.textContent = `正在应用：${pendingApply.label}`;
+        ui.applyHint.classList.remove("is-warn");
+      } else if (plan.nextStep) {
+        ui.applyButton.disabled = busy;
+        ui.applyButton.textContent = `一键更换（余 ${plan.actionableCount} 步）`;
+        const extraBlocked = plan.blockedSteps.length ? ` · 另有 ${plan.blockedSteps.length} 项受限` : "";
+        ui.applyHint.textContent = `下一步：${describeStep(context, plan.nextStep)}${extraBlocked}`;
+        ui.applyHint.classList.remove("is-warn");
+      } else {
+        ui.applyButton.disabled = true;
+        ui.applyButton.textContent = `余 ${plan.blockedSteps.length} 项需手动处理`;
+        const first = plan.blockedSteps[0];
+        ui.applyHint.textContent = first ? `${first.label}：${first.blockedReason}` : "";
+        ui.applyHint.classList.add("is-warn");
+      }
+    }
+
     for (const change of changes) {
       const li = el("li", null, { tabindex: "-1" }), title = el("div", null, { class: "change-title" });
       title.append(el("strong", change.label));
+      const blockedReason = blockedByChange.get(change);
+      if (blockedReason) title.append(el("span", blockedReason, { class: "blocked-tag" }));
       const destination = Adapter.target(context, change);
       if (destination) title.append(button("定位", () => {
         destination.scrollIntoView({ block: "center", behavior: "instant" });
@@ -1314,7 +1458,12 @@
       }
       const fingerprint = Core.stable(ctx.raw);
       context = ctx;
-      if (last !== fingerprint || recovered || highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
+      if (pendingApply && (pendingApply.scope !== ctx.scope || pendingApply.fingerprint !== fingerprint)) {
+        clearPendingApply();
+      }
+      if (last !== fingerprint || recovered ||
+          (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap)) ||
+          highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
           [...markers.values()].some(marker => !marker.host.isConnected) || unresolved.some(change => Adapter.target(ctx, change))) {
         last = fingerprint;

@@ -364,3 +364,220 @@ test("ignoreHarmlessEmpty suppresses only zero-impact empty target slots while k
   for (const skill of lifeTypes) allTarget.wearableMap[`/item_locations/${skill}_tool`] = "";
   assert.equal(Core.diff(allCur, Core.snapshot(allTarget), { ignoreHarmlessEmpty: true, itemDetails }).length, 10);
 });
+
+test("extended harmless conflict rules suppress labyrinth pouch, zero-combat gear, compatible larger pouch, equivalent highest enhancement, trigger order/no-value, and harmless slot shifts", () => {
+  const itemDetails = {
+    "/items/bow": { equipmentDetail: { type: "/equipment_types/two_hand", combatStats: { rangedDamage: 120 } } },
+    "/items/hood": { equipmentDetail: { type: "/equipment_types/head", combatStats: { armor: 40 } } },
+    "/items/medium_pouch": { equipmentDetail: { type: "/equipment_types/pouch", combatStats: { foodSlots: 1, drinkSlots: 1 } } },
+    "/items/large_pouch": { equipmentDetail: { type: "/equipment_types/pouch", combatStats: { foodSlots: 2, drinkSlots: 2 } } },
+    "/items/jumbo_pouch": { equipmentDetail: { type: "/equipment_types/pouch", combatStats: { foodSlots: 2, drinkSlots: 2 } } },
+    "/items/guzzling_pouch": { equipmentDetail: { type: "/equipment_types/pouch", combatStats: { foodSlots: 2, drinkSlots: 2, drinkConcentration: 0.1 }, noncombatStats: { drinkConcentration: 0.1 } } },
+    "/items/milking_charm": { equipmentDetail: { type: "/equipment_types/charm", noncombatStats: { milkingEfficiency: 0.05 } } },
+    "/items/ranged_charm": { equipmentDetail: { type: "/equipment_types/charm", combatStats: { rangedExperience: 0.05 } } },
+    "/items/skilling_cloak": { equipmentDetail: { type: "/equipment_types/back", noncombatStats: { skillingSpeed: 0.05 } } },
+    "/items/enh_only_gloves": { equipmentDetail: { type: "/equipment_types/hands", noncombatStats: {}, noncombatEnhancementBonuses: { woodcuttingSpeed: 0.01 } } }
+  };
+
+  // 1. Labyrinth subplan with empty pouch keeps even Guzzling Pouch (consumables are personal in labyrinth).
+  const labBase = raw();
+  labBase.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/guzzling_pouch::10";
+  const labTarget = Core.importSolo(JSON.stringify({
+    format: "mwi-vue-solo", version: 2, loadoutTag: "【迷宫】",
+    player: { equipment: { weapon: { itemHrid: "/items/bow", enhancementLevel: 12 } }, abilities: [{ abilityHrid: "/abilities/shot" }], food: [], drinks: [], triggerMap: {} }
+  }), labBase, 71);
+  labTarget.abilityMap = structuredClone(labBase.abilityMap);
+  labTarget.abilityCombatTriggersMap = structuredClone(labBase.abilityCombatTriggersMap);
+  assert.deepEqual(Core.diff(labBase, Core.snapshot(labTarget), { ignoreHarmlessEmpty: true, itemDetails }), []);
+
+  // 2. Combat empty slot ignores pure-life gear (0 combatStats) while keeping combat charm.
+  const combatTgt = raw();
+  combatTgt.wearableMap = { "/item_locations/two_hand": "71::/item_locations/inventory::/items/bow::12" };
+  const combatCur = structuredClone(combatTgt);
+  combatCur.wearableMap["/item_locations/charm"] = "71::/item_locations/inventory::/items/milking_charm::5";
+  combatCur.wearableMap["/item_locations/back"] = "71::/item_locations/inventory::/items/skilling_cloak::10";
+  assert.deepEqual(Core.diff(combatCur, Core.snapshot(combatTgt), { ignoreHarmlessEmpty: true, itemDetails }), []);
+  combatCur.wearableMap["/item_locations/charm"] = "71::/item_locations/inventory::/items/ranged_charm::5";
+  assert.deepEqual(Core.diff(combatCur, Core.snapshot(combatTgt), { ignoreHarmlessEmpty: true, itemDetails }).map(c => c.slot), ["charm"]);
+
+  // 3. Life empty slot checks noncombatEnhancementBonuses too.
+  const wcTgt = life("/action_types/woodcutting");
+  wcTgt.wearableMap = { "/item_locations/woodcutting_tool": "71::/item_locations/inventory::/items/woodcutting_tool::8" };
+  const wcCur = structuredClone(wcTgt);
+  wcCur.wearableMap["/item_locations/hands"] = "71::/item_locations/inventory::/items/enh_only_gloves::0";
+  assert.deepEqual(Core.diff(wcCur, Core.snapshot(wcTgt), { ignoreHarmlessEmpty: true, itemDetails }), []);
+  wcCur.wearableMap["/item_locations/hands"] = "71::/item_locations/inventory::/items/enh_only_gloves::5";
+  assert.deepEqual(Core.diff(wcCur, Core.snapshot(wcTgt), { ignoreHarmlessEmpty: true, itemDetails }).map(c => c.slot), ["hands"]);
+
+  // 4. Compatible larger/equal pouch covers smaller pouch without downgrading; guzzling vs plain still differs when drinks exist.
+  const pouchTgt = structuredClone(combatTgt);
+  pouchTgt.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/medium_pouch::0";
+  pouchTgt.foodItemHrids = ["/items/yogurt", "", ""];
+  pouchTgt.drinkItemHrids = ["/items/coffee", "", ""];
+  const pouchCur = structuredClone(pouchTgt);
+  pouchCur.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/large_pouch::0";
+  assert.deepEqual(Core.diff(pouchCur, Core.snapshot(pouchTgt), { ignoreHarmlessEmpty: true, itemDetails }), []);
+  pouchCur.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/guzzling_pouch::5";
+  assert.deepEqual(Core.diff(pouchCur, Core.snapshot(pouchTgt), { ignoreHarmlessEmpty: true, itemDetails }).map(c => c.slot), ["pouch"]);
+
+  // 5. Highest enhancement mode kept when player's highest owned level of every target item equals target exact level.
+  const exactTgt = structuredClone(combatTgt);
+  exactTgt.useExactEnhancement = true;
+  exactTgt.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/medium_pouch::0";
+  const highestCur = structuredClone(exactTgt);
+  highestCur.useExactEnhancement = false;
+  highestCur.wearableMap["/item_locations/two_hand"] = "71::/item_locations/two_hand::/items/bow::8"; // stale hash suffix under highest mode
+  highestCur.wearableMap["/item_locations/pouch"] = "71::/item_locations/pouch::/items/large_pouch::0"; // compatible pouch
+  const ownedExact = new Map([
+    ["71::/item_locations/two_hand::/items/bow::12", { itemLocationHrid: "/item_locations/two_hand", itemHrid: "/items/bow", enhancementLevel: 12, count: 1 }]
+  ]);
+  assert.deepEqual(Core.diff(highestCur, Core.snapshot(exactTgt), { ignoreHarmlessEmpty: true, itemDetails, characterItemMap: ownedExact }), []);
+  // If player owns a higher +15 bow while target specifically asks for +12, do NOT suppress the exact enhancement switch!
+  const ownedHigher = new Map([
+    ...ownedExact,
+    ["71::/item_locations/inventory::/items/bow::15", { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/bow", enhancementLevel: 15, count: 1 }]
+  ]);
+  assert.ok(Core.diff(highestCur, Core.snapshot(exactTgt), { ignoreHarmlessEmpty: true, itemDetails, characterItemMap: ownedHigher }).some(c => c.kind === "setting"));
+
+  // 6. Trigger AND-order and no-value comparator (is_active / is_inactive) value differences are ignored under ignoreHarmlessEmpty.
+  const trigTgt = structuredClone(combatTgt);
+  const t1 = { dependencyHrid: "/combat_trigger_dependencies/self", conditionHrid: "/combat_trigger_conditions/current_hp", comparatorHrid: "/combat_trigger_comparators/less_than_equal", value: 50 };
+  const t2 = { dependencyHrid: "/combat_trigger_dependencies/self", conditionHrid: "/combat_trigger_conditions/frenzy", comparatorHrid: "/combat_trigger_comparators/is_inactive", value: 0 };
+  trigTgt.abilityCombatTriggersMap["/abilities/shot"] = [t1, t2];
+  const trigCur = structuredClone(trigTgt);
+  trigCur.abilityCombatTriggersMap["/abilities/shot"] = [{ ...t2, value: 99 }, t1];
+  assert.deepEqual(Core.diff(trigCur, Core.snapshot(trigTgt), { ignoreHarmlessEmpty: true, itemDetails }), []);
+  // Raw diff without ignoreHarmlessEmpty remains strict.
+  assert.ok(Core.diff(trigCur, Core.snapshot(trigTgt)).some(c => c.kind === "ability_trigger"));
+
+  // 7. Life drinks ignore order; combat normal abilities & consumables ignore empty-slot shifts while keeping trigger diffs on live slots.
+  const lifeDrinkTgt = life("/action_types/woodcutting");
+  lifeDrinkTgt.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/large_pouch::0";
+  lifeDrinkTgt.drinkItemHrids = ["/items/tea_a", "/items/tea_b", ""];
+  const lifeDrinkCur = structuredClone(lifeDrinkTgt);
+  lifeDrinkCur.drinkItemHrids = ["", "/items/tea_b", "/items/tea_a"];
+  assert.deepEqual(Core.diff(lifeDrinkCur, Core.snapshot(lifeDrinkTgt), { ignoreHarmlessEmpty: true, itemDetails }), []);
+
+  const shiftTgt = structuredClone(combatTgt);
+  shiftTgt.wearableMap["/item_locations/pouch"] = "71::/item_locations/inventory::/items/large_pouch::0";
+  shiftTgt.abilityMap = { 1: "/abilities/shot", 2: "/abilities/heal", 3: "/abilities/fire", 4: "", 5: "" };
+  shiftTgt.abilityCombatTriggersMap["/abilities/fire"] = [t1];
+  shiftTgt.foodItemHrids = ["/items/yogurt", "", ""];
+  const shiftCur = structuredClone(shiftTgt);
+  shiftCur.abilityMap = { 1: "/abilities/shot", 2: "", 3: "/abilities/heal", 4: "", 5: "/abilities/fire" };
+  shiftCur.abilityCombatTriggersMap["/abilities/fire"] = [];
+  shiftCur.foodItemHrids = ["", "/items/yogurt", ""];
+  const shiftDiffs = Core.diff(shiftCur, Core.snapshot(shiftTgt), { ignoreHarmlessEmpty: true, itemDetails });
+  assert.deepEqual(shiftDiffs.map(c => `${c.kind}:${c.slot}`), ["ability_trigger:5"]);
+});
+
+test("planApply orders setting -> pouch -> 2H/off-hand -> gear -> abilities -> consumables -> triggers and blocks missing items cleanly", () => {
+  const itemDetails = {
+    "/items/bow": { equipmentDetail: { type: "/equipment_types/two_hand", levelRequirements: [{ skillHrid: "/skills/ranged", level: 50 }], combatStats: { rangedDamage: 120 } } },
+    "/items/sword": { equipmentDetail: { type: "/equipment_types/main_hand", combatStats: { slashDamage: 90 } } },
+    "/items/shield": { equipmentDetail: { type: "/equipment_types/off_hand", combatStats: { armor: 60 } } },
+    "/items/hood": { equipmentDetail: { type: "/equipment_types/head", combatStats: { armor: 40 } } },
+    "/items/large_pouch": { equipmentDetail: { type: "/equipment_types/pouch", combatStats: { foodSlots: 2, drinkSlots: 2 } } },
+    "/items/yogurt": { categoryHrid: "/item_categories/food", consumableDetail: { usableInActionTypeMap: { "/action_types/combat": true } } },
+    "/items/cake": { categoryHrid: "/item_categories/food", consumableDetail: { usableInActionTypeMap: { "/action_types/combat": true } } }
+  };
+  const abilityDetails = {
+    "/abilities/shot": { isSpecialAbility: true },
+    "/abilities/heal": { isSpecialAbility: false },
+    "/abilities/fire": { isSpecialAbility: false }
+  };
+  const current = {
+    id: 12, name: "战斗", actionTypeHrid: "/action_types/combat", useExactEnhancement: false, isDefault: false, suppressValidation: false,
+    wearableMap: { "/item_locations/two_hand": "71::/item_locations/two_hand::/items/bow::10" },
+    abilityMap: { 1: "/abilities/shot", 2: "/abilities/heal", 3: "", 4: "", 5: "" },
+    foodItemHrids: ["/items/yogurt", "", ""],
+    drinkItemHrids: ["", "", ""],
+    abilityCombatTriggersMap: { "/abilities/heal": [{ dependencyHrid: "/combat_trigger_dependencies/self", conditionHrid: "/combat_trigger_conditions/current_hp", comparatorHrid: "/combat_trigger_comparators/less_than_equal", value: 50 }] },
+    consumableCombatTriggersMap: {}
+  };
+  const target = {
+    ...structuredClone(current),
+    useExactEnhancement: true,
+    wearableMap: {
+      "/item_locations/main_hand": "71::/item_locations/inventory::/items/sword::10",
+      "/item_locations/off_hand": "71::/item_locations/inventory::/items/shield::10",
+      "/item_locations/head": "71::/item_locations/inventory::/items/hood::12",
+      "/item_locations/pouch": "71::/item_locations/inventory::/items/large_pouch::0"
+    },
+    abilityMap: { 1: "/abilities/shot", 2: "/abilities/fire", 3: "", 4: "", 5: "" },
+    foodItemHrids: ["/items/yogurt", "/items/cake", ""],
+    abilityCombatTriggersMap: {
+      "/abilities/fire": [{ dependencyHrid: "/combat_trigger_dependencies/self", conditionHrid: "/combat_trigger_conditions/current_hp", comparatorHrid: "/combat_trigger_comparators/less_than_equal", value: 80 }]
+    }
+  };
+  const characterItemMap = new Map([
+    ["71::/item_locations/inventory::/items/sword::10", { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/sword", enhancementLevel: 10, count: 1 }],
+    ["71::/item_locations/inventory::/items/sword::14", { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/sword", enhancementLevel: 14, count: 1 }],
+    ["71::/item_locations/inventory::/items/shield::10", { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/shield", enhancementLevel: 10, count: 1 }],
+    ["71::/item_locations/inventory::/items/large_pouch::0", { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/large_pouch", enhancementLevel: 0, count: 1 }],
+    ["71::/item_locations/inventory::/items/cake::0", { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/cake", enhancementLevel: 0, count: 5 }]
+    // Note: /items/hood +12 is intentionally missing!
+  ]);
+  const characterAbilityMap = new Map([
+    ["/abilities/shot", { abilityHrid: "/abilities/shot", level: 10 }],
+    ["/abilities/heal", { abilityHrid: "/abilities/heal", level: 10 }],
+    ["/abilities/fire", { abilityHrid: "/abilities/fire", level: 10 }]
+  ]);
+  const characterSkillMap = new Map([
+    ["/skills/intelligence", { level: 90 }],
+    ["/skills/ranged", { level: 90 }]
+  ]);
+
+  const plan = Core.planApply(current, Core.snapshot(target), {
+    itemDetails, abilityDetails, characterItemMap, characterAbilityMap, characterSkillMap
+  });
+  assert.equal(plan.blockedSteps.length, 1);
+  assert.equal(plan.blockedSteps[0].key, "equipment:head");
+  assert.equal(plan.nextStep.key, "setting:enhancement");
+  assert.equal(plan.nextStep.call, "updateLoadout");
+  assert.equal(plan.nextStep.payload.useExactEnhancement, true);
+
+  // Verify execution order: setting -> pouch -> main_hand (replaces 2H) -> off_hand -> ability:2 -> food:1 (waiting on pouch) -> ability_trigger:2 (waiting on ability:2).
+  const actionableKeys = plan.steps.filter(s => s.status !== "blocked").map(s => `${s.key}:${s.status}`);
+  assert.deepEqual(actionableKeys, [
+    "setting:enhancement:ready",
+    "equipment:pouch:ready",
+    "equipment:main_hand:ready",
+    "equipment:off_hand:ready",
+    "ability:2:ready",
+    "food:1:waiting",
+    "ability_trigger:2:waiting"
+  ]);
+  assert.equal(plan.actionableCount, 7);
+
+  // Simulate stepping through all 7 clicks one by one!
+  const state = structuredClone(current);
+  let clicks = 0;
+  while (true) {
+    const p = Core.planApply(state, Core.snapshot(target), {
+      itemDetails, abilityDetails, characterItemMap, characterAbilityMap, characterSkillMap
+    });
+    if (!p.nextStep) break;
+    clicks++;
+    const step = p.nextStep;
+    if (step.call === "updateLoadout") {
+      state.useExactEnhancement = step.payload.useExactEnhancement;
+    } else if (step.payload.slotType === "equipment") {
+      if (step.payload.slotKey === "/item_locations/main_hand") delete state.wearableMap["/item_locations/two_hand"];
+      state.wearableMap[step.payload.slotKey] = step.payload.itemIdentifier || null;
+    } else if (step.payload.slotType === "ability") {
+      state.abilityMap[Number(step.payload.slotKey)] = step.payload.itemIdentifier || "";
+    } else if (step.payload.slotType === "food") {
+      state.foodItemHrids[Number(step.payload.slotKey)] = step.payload.itemIdentifier || "";
+    } else if (step.payload.slotType === "ability_trigger") {
+      state.abilityCombatTriggersMap[step.payload.slotKey] = step.payload.combatTriggers;
+    }
+    assert.ok(clicks <= 10, "step loop must converge");
+  }
+  assert.equal(clicks, 7);
+  const finalPlan = Core.planApply(state, Core.snapshot(target), {
+    itemDetails, abilityDetails, characterItemMap, characterAbilityMap, characterSkillMap
+  });
+  assert.equal(finalPlan.actionableCount, 0);
+  assert.deepEqual(finalPlan.blockedSteps.map(s => s.key), ["equipment:head"]);
+});

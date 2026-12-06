@@ -941,16 +941,28 @@
     document.head.append(style);
   }
 
-  function itemDetails() {
+  function clientData() {
     try {
       const game = gameRuntime();
-      if (app.VirtualDraft?.catalog) return app.VirtualDraft.catalog(game?.codec, game?.sprites).items;
+      if (app.VirtualDraft?.catalog) {
+        const cat = app.VirtualDraft.catalog(game?.codec, game?.sprites);
+        return { items: cat.items || null, abilities: cat.abilities || null, comparators: cat.comparators || null };
+      }
       const raw = root.localStorage.getItem("initClientData");
       if (!raw) return null;
       const text = raw.trimStart().startsWith("{") ? raw : game?.codec?.decompressFromUTF16(raw);
-      return text ? JSON.parse(text).itemDetailMap || null : null;
+      if (!text) return null;
+      const parsed = JSON.parse(text);
+      return {
+        items: parsed.itemDetailMap || null,
+        abilities: parsed.abilityDetailMap || null,
+        comparators: parsed.combatTriggerComparatorDetailMap || null
+      };
     } catch (_) { return null; }
   }
+  function itemDetails() {
+    return clientData()?.items || null;
+  }
 
-  app.Overview = Object.freeze({ start, sync, currentScene, itemDetails });
+  app.Overview = Object.freeze({ start, sync, currentScene, itemDetails, clientData });
 })(globalThis);

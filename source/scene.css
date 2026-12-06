@@ -387,6 +387,33 @@ textarea { resize: vertical; }
 }
 .active-scene.diff-open .diff-caret { transform: rotate(180deg); }
 
+.apply-bar {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--scene-line-soft);
+}
+.apply-btn {
+  width: 100%;
+  min-height: 32px;
+  font-weight: 600;
+  text-align: center;
+}
+.apply-btn.is-pending {
+  opacity: 0.78;
+  cursor: progress;
+}
+.apply-hint {
+  font-size: 0.85em;
+  color: var(--scene-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 1.4em;
+}
+.apply-hint.is-warn { color: var(--scene-warn); }
+
 .active-actions {
   display: flex;
   align-items: center;
@@ -447,6 +474,7 @@ li:last-child { border-bottom: 0; padding-bottom: 0; }
 }
 .change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }
 .unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }
+.blocked-tag { color: var(--scene-danger); font-size: 0.82em; }
 .values {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);

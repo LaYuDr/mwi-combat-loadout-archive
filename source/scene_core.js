@@ -329,6 +329,74 @@
   const LIFE_SKILLS = new Set(["milking", "foraging", "woodcutting", "cheesesmithing", "crafting", "tailoring", "cooking", "brewing", "alchemy", "enhancing"]);
   const GATHERING_SKILLS = new Set(["milking", "foraging", "woodcutting"]);
   const UNIVERSAL_LIFE_STATS = new Set(["skillingSpeed", "skillingEfficiency", "skillingEssenceFind", "skillingRareFind", "skillingExperience", "taskSpeed"]);
+  const ABILITY_SLOT_LEVELS = { 1: 1, 2: 1, 3: 20, 4: 50, 5: 90 };
+  const NO_VALUE_COMPARATORS = new Set(["/combat_trigger_comparators/is_active", "/combat_trigger_comparators/is_inactive"]);
+  const EQUIPMENT_ORDER = Object.keys(EQUIPMENT);
+
+  function isEquipLocation(loc) {
+    if (typeof loc !== "string" || !loc.startsWith("/item_locations/")) return false;
+    const slot = loc.slice("/item_locations/".length);
+    return slot === "two_hand" || Object.hasOwn(EQUIPMENT, slot);
+  }
+  function indexOwnedItems(characterItemMap) {
+    if (!(characterItemMap instanceof Map)) return null;
+    const equipmentByHrid = new Map(), maxEnhancement = new Map(), inventoryHrids = new Set();
+    for (const [hash, entry] of characterItemMap) {
+      if (!entry || typeof entry.itemHrid !== "string") continue;
+      const loc = entry.itemLocationHrid;
+      const inInventory = loc === "/item_locations/inventory";
+      const count = inInventory ? Number(entry.count || 0) : (entry.count === undefined ? 1 : Number(entry.count));
+      if (count <= 0) continue;
+      if (inInventory) inventoryHrids.add(entry.itemHrid);
+      if (inInventory || isEquipLocation(loc)) {
+        const enh = Number.isSafeInteger(entry.enhancementLevel) ? entry.enhancementLevel : 0;
+        const list = equipmentByHrid.get(entry.itemHrid) || [];
+        list.push({ hash: typeof entry.hash === "string" && entry.hash ? entry.hash : hash, item: entry, enhancementLevel: enh, inInventory });
+        equipmentByHrid.set(entry.itemHrid, list);
+        if (!maxEnhancement.has(entry.itemHrid) || enh > maxEnhancement.get(entry.itemHrid)) {
+          maxEnhancement.set(entry.itemHrid, enh);
+        }
+      }
+    }
+    return { equipmentByHrid, maxEnhancement, inventoryHrids };
+  }
+  function pouchCaps(pouch, itemDetails) {
+    if (!pouch || !itemDetails) return { food: 1, drink: 1 };
+    const stats = itemDetails[pouch.itemHrid]?.equipmentDetail?.combatStats;
+    if (!object(stats)) return { food: 1, drink: 1 };
+    return {
+      food: Math.min(3, 1 + (Number(stats.foodSlots) || 0)),
+      drink: Math.min(3, 1 + (Number(stats.drinkSlots) || 0))
+    };
+  }
+  function comparatorAllowsValue(comparatorHrid, comparatorDetails) {
+    if (object(comparatorDetails) && object(comparatorDetails[comparatorHrid])) {
+      return Boolean(comparatorDetails[comparatorHrid].allowValue);
+    }
+    return !NO_VALUE_COMPARATORS.has(comparatorHrid);
+  }
+  function normalizeTriggerEntry(trigger, comparatorDetails) {
+    const out = copy(trigger);
+    if (!comparatorAllowsValue(out.comparatorHrid, comparatorDetails)) out.value = 0;
+    else out.value = Number(out.value) || 0;
+    return out;
+  }
+  function triggersEqual(fromList, toList, ignoreEmpty, comparatorDetails) {
+    const a = Array.isArray(fromList) ? fromList : [];
+    const b = Array.isArray(toList) ? toList : [];
+    if (!ignoreEmpty) return stable(a) === stable(b);
+    if (a.length !== b.length) return false;
+    if (!a.length) return true;
+    const normA = a.map(t => stable(normalizeTriggerEntry(t, comparatorDetails))).sort();
+    const normB = b.map(t => stable(normalizeTriggerEntry(t, comparatorDetails))).sort();
+    return stable(normA) === stable(normB);
+  }
+  function isSlotUnlockedByIntel(slot, characterSkillMap) {
+    if (!(characterSkillMap instanceof Map)) return true;
+    const intel = characterSkillMap.get("/skills/intelligence")?.level;
+    if (!Number.isFinite(intel)) return true;
+    return intel >= (ABILITY_SLOT_LEVELS[slot] || 1);
+  }
   function diff(current, target, options = null) {
     const a = validate(current), b = validateSnapshot(target).raw, changes = [];
     if (a.id !== b.id || (a.actionTypeHrid || "") !== (b.actionTypeHrid || ""))
@@ -337,6 +405,9 @@
     const labyrinth = isLabyrinthLoadout(b);
     const ignoreEmpty = Boolean(options?.ignoreHarmlessEmpty);
     const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
+    const comparatorDetails = object(options?.comparatorDetails) ? options.comparatorDetails : null;
+    const characterSkillMap = options?.characterSkillMap instanceof Map ? options.characterSkillMap : null;
+    const owned = ignoreEmpty ? indexOwnedItems(options?.characterItemMap) : null;
     const actionSkill = typeof b.actionTypeHrid === "string" && b.actionTypeHrid.startsWith("/action_types/")
       ? b.actionTypeHrid.slice("/action_types/".length) : "";
     const isSingleLife = LIFE_SKILLS.has(actionSkill);
@@ -345,89 +416,459 @@
     const add = (kind, slot, label, from, to) => {
       if (stable(from) !== stable(to)) changes.push({ kind, slot, label, from, to });
     };
-    add("setting", "enhancement", "强化选择", a.useExactEnhancement, b.useExactEnhancement);
+    const addTrigger = (kind, slot, label, from, to) => {
+      if (!triggersEqual(from, to, ignoreEmpty, comparatorDetails)) changes.push({ kind, slot, label, from, to });
+    };
     const ae = equipment(a), be = equipment(b);
+    const isSkippedEquipment = key =>
+      (labyrinth && labyrinthPersonalSlots.includes(key)) ||
+      (key === "back" && inheritsLabyrinthCape(b)) ||
+      (ignoreEmpty && labyrinth && key === "pouch" && !be.pouch);
     const isTwoHandTarget = Boolean(
       b.wearableMap["/item_locations/two_hand"] ||
       (be.main_hand && itemDetails?.[be.main_hand.itemHrid]?.equipmentDetail?.type === "/equipment_types/two_hand")
     );
-    const isHarmlessEmptyPouch = currentPouch => {
-      if (!currentPouch) return true;
-      const detail = itemDetails?.[currentPouch.itemHrid]?.equipmentDetail;
-      if (!detail) return true;
-      if (object(detail.combatStats)) {
-        for (const [stat, val] of Object.entries(detail.combatStats)) {
-          if (!val || stat === "foodSlots" || stat === "drinkSlots") continue;
+    const effectivePouchStats = (gear, useHighest) => {
+      const detail = itemDetails?.[gear.itemHrid]?.equipmentDetail;
+      if (!detail) return null;
+      const enh = (useHighest && owned?.maxEnhancement.has(gear.itemHrid)
+        ? owned.maxEnhancement.get(gear.itemHrid) : gear.enhancementLevel) || 0;
+      const out = {};
+      const collect = (base, bonus, prefix) => {
+        if (!object(base) && !object(bonus)) return;
+        const keys = new Set([...(object(base) ? Object.keys(base) : []), ...(enh > 0 && object(bonus) ? Object.keys(bonus) : [])]);
+        for (const stat of keys) {
+          if (stat === "foodSlots" || stat === "drinkSlots") continue;
           if (stat === "drinkConcentration" && !targetHasDrinks) continue;
           if (stat === "foodHaste" && (!combat || !targetHasFood)) continue;
-          return false;
+          const bVal = object(base) ? base[stat] : 0;
+          const eVal = enh > 0 && object(bonus) ? bonus[stat] : 0;
+          if ((typeof bVal === "number" && bVal !== 0) || (typeof eVal === "number" && eVal !== 0)) {
+            out[`${prefix}:${stat}`] = [Number(bVal) || 0, enh > 0 ? Number(eVal) || 0 : 0, enh];
+          } else if (typeof bVal !== "number" && bVal) {
+            out[`${prefix}:${stat}`] = bVal;
+          }
         }
-      }
-      if (!combat && object(detail.noncombatStats)) {
-        for (const [stat, val] of Object.entries(detail.noncombatStats)) {
-          if (!val) continue;
+      };
+      collect(detail.combatStats, detail.combatEnhancementBonuses, "c");
+      if (!combat) collect(detail.noncombatStats, detail.noncombatEnhancementBonuses, "n");
+      return out;
+    };
+    const isHarmlessEmptyPouch = currentPouch => {
+      if (!currentPouch) return true;
+      if (!itemDetails?.[currentPouch.itemHrid]?.equipmentDetail) return true;
+      const stats = effectivePouchStats(currentPouch, !a.useExactEnhancement);
+      return Boolean(stats && Object.keys(stats).length === 0);
+    };
+    const isCompatiblePouch = (currentPouch, targetPouch) => {
+      if (!currentPouch || !targetPouch || !itemDetails) return false;
+      if (!itemDetails[currentPouch.itemHrid]?.equipmentDetail || !itemDetails[targetPouch.itemHrid]?.equipmentDetail) return false;
+      const curStats = effectivePouchStats(currentPouch, !a.useExactEnhancement), tgtStats = effectivePouchStats(targetPouch, !b.useExactEnhancement);
+      if (!curStats || !tgtStats || stable(curStats) !== stable(tgtStats)) return false;
+      const curCaps = pouchCaps(currentPouch, itemDetails);
+      const maxUsed = list => {
+        if (!Array.isArray(list)) return 0;
+        let last = -1;
+        list.forEach((v, idx) => { if (v) last = idx; });
+        return last + 1;
+      };
+      const needFood = combat ? maxUsed(b.foodItemHrids) : 0;
+      const needDrink = b.actionTypeHrid ? maxUsed(b.drinkItemHrids) : 0;
+      return curCaps.food >= needFood && curCaps.drink >= needDrink;
+    };
+    const pouchIgnored = ignoreEmpty && !be.pouch && (labyrinth || isHarmlessEmptyPouch(ae.pouch));
+    const pouchCompatible = ignoreEmpty && Boolean(ae.pouch && be.pouch && ae.pouch.itemHrid !== be.pouch.itemHrid && isCompatiblePouch(ae.pouch, be.pouch));
+    // Simulator imports force useExactEnhancement=true; if the player uses "highest enhancement"
+    // and their highest owned level of every target item already equals the target level, switching
+    // the checkbox changes nothing in practice.
+    const keepHighestEnhancement = Boolean(
+      ignoreEmpty && !a.useExactEnhancement && b.useExactEnhancement && owned &&
+      Object.entries(be).every(([key, gear]) => {
+        if (!gear || isSkippedEquipment(key) || (key === "pouch" && pouchCompatible)) return true;
+        return owned.maxEnhancement.get(gear.itemHrid) === gear.enhancementLevel;
+      })
+    );
+    const effectiveExact = b.useExactEnhancement && !keepHighestEnhancement;
+    if (!keepHighestEnhancement) add("setting", "enhancement", "强化选择", a.useExactEnhancement, b.useExactEnhancement);
+    const isZeroCombatItem = gear => {
+      if (!gear || !itemDetails) return false;
+      const detail = itemDetails[gear.itemHrid]?.equipmentDetail;
+      if (!detail) return false;
+      const enh = gear.enhancementLevel || 0;
+      const checkMap = map => {
+        if (!object(map)) return true;
+        for (const [stat, val] of Object.entries(map)) {
+          if (!val || stat === "foodSlots" || stat === "drinkSlots") continue;
           if (stat === "drinkConcentration" && !targetHasDrinks) continue;
+          if (stat === "foodHaste" && !targetHasFood) continue;
+          if (Array.isArray(val) && !val.length) continue;
           return false;
         }
-      }
-      return true;
+        return true;
+      };
+      return checkMap(detail.combatStats) && (enh <= 0 || checkMap(detail.combatEnhancementBonuses));
     };
-    const affectsLifeSkill = (itemHrid, skill) => {
-      const detail = itemDetails?.[itemHrid];
+    const affectsLifeSkill = (gear, skill) => {
+      const detail = itemDetails?.[gear.itemHrid];
       if (!detail) return true;
-      const stats = detail.equipmentDetail?.noncombatStats;
-      if (!object(stats)) return false;
-      for (const [stat, val] of Object.entries(stats)) {
-        if (!val) continue;
-        if (UNIVERSAL_LIFE_STATS.has(stat)) return true;
-        if (stat === "drinkConcentration" && targetHasDrinks) return true;
-        if (stat === "gatheringQuantity" && GATHERING_SKILLS.has(skill)) return true;
-        if (stat === "enhancingSuccess" && skill === "enhancing") return true;
-        if (stat.startsWith(skill)) return true;
-      }
-      return false;
+      const enh = gear.enhancementLevel || 0;
+      const checkStats = stats => {
+        if (!object(stats)) return false;
+        for (const [stat, val] of Object.entries(stats)) {
+          if (!val) continue;
+          if (UNIVERSAL_LIFE_STATS.has(stat)) return true;
+          if (stat === "drinkConcentration" && targetHasDrinks) return true;
+          if (stat === "gatheringQuantity" && GATHERING_SKILLS.has(skill)) return true;
+          if (stat === "enhancingSuccess" && skill === "enhancing") return true;
+          if (stat.startsWith(skill)) return true;
+        }
+        return false;
+      };
+      return checkStats(detail.equipmentDetail?.noncombatStats) ||
+        (enh > 0 && checkStats(detail.equipmentDetail?.noncombatEnhancementBonuses));
     };
-    const pouchIgnored = ignoreEmpty && !be.pouch && isHarmlessEmptyPouch(ae.pouch);
     for (const key of new Set([...Object.keys(ae), ...Object.keys(be)])) {
-      if (labyrinth && labyrinthPersonalSlots.includes(key)) continue;
-      if (key === "back" && inheritsLabyrinthCape(b)) continue;
-      const normalize = v => v ? { itemHrid: v.itemHrid, ...(b.useExactEnhancement ? { enhancementLevel: v.enhancementLevel } : {}) } : null;
+      if (isSkippedEquipment(key)) continue;
+      if (key === "pouch" && pouchCompatible) continue;
+      const normalize = v => v ? { itemHrid: v.itemHrid, ...(effectiveExact ? { enhancementLevel: v.enhancementLevel } : {}) } : null;
       const from = normalize(ae[key]), to = normalize(be[key]);
       if (ignoreEmpty && to === null && from !== null) {
         if (key === "off_hand" && isTwoHandTarget) continue;
         if (key === "trinket") continue;
         if (key === "pouch" && pouchIgnored) continue;
+        if (combat && itemDetails && isZeroCombatItem(ae[key])) continue;
         if (isSingleLife && key.endsWith("_tool") && key !== `${actionSkill}_tool`) continue;
-        if (isSingleLife && itemDetails && !affectsLifeSkill(from.itemHrid, actionSkill)) continue;
+        if (isSingleLife && itemDetails && !affectsLifeSkill(ae[key], actionSkill)) continue;
       }
       add("equipment", key, EQUIPMENT[key] || key, from, to);
     }
-    if (combat) for (let slot = 1; slot <= 5; slot++) {
-      const from = a.abilityMap[slot] || null, to = b.abilityMap[slot] || null;
-      add("ability", slot, `技能 ${slot}`, from, to);
-      add("ability_trigger", slot, `技能 ${slot} · 触发条件`, from ? a.abilityCombatTriggersMap?.[from] || [] : [], to ? b.abilityCombatTriggersMap?.[to] || [] : []);
+    if (combat) {
+      const a1 = a.abilityMap[1] || null, b1 = b.abilityMap[1] || null;
+      add("ability", 1, "技能 1", a1, b1);
+      addTrigger("ability_trigger", 1, "技能 1 · 触发条件", a1 ? a.abilityCombatTriggersMap?.[a1] || [] : [], b1 ? b.abilityCombatTriggersMap?.[b1] || [] : []);
+      const normalSlots = [2, 3, 4, 5];
+      const normalSameOrder = ignoreEmpty && (() => {
+        const aEntries = [], bList = [];
+        for (const slot of normalSlots) {
+          const av = a.abilityMap[slot] || null, bv = b.abilityMap[slot] || null;
+          if (av) {
+            if (!isSlotUnlockedByIntel(slot, characterSkillMap)) return false;
+            aEntries.push({ slot, id: av });
+          }
+          if (bv) bList.push(bv);
+        }
+        return aEntries.length === bList.length && aEntries.every((entry, idx) => entry.id === bList[idx]);
+      })();
+      if (normalSameOrder) {
+        for (const slot of normalSlots) {
+          const id = a.abilityMap[slot] || null;
+          if (!id) continue;
+          addTrigger("ability_trigger", slot, `技能 ${slot} · 触发条件`, a.abilityCombatTriggersMap?.[id] || [], b.abilityCombatTriggersMap?.[id] || []);
+        }
+      } else {
+        for (const slot of normalSlots) {
+          const from = a.abilityMap[slot] || null, to = b.abilityMap[slot] || null;
+          if (ignoreEmpty && to === null && !isSlotUnlockedByIntel(slot, characterSkillMap)) continue;
+          add("ability", slot, `技能 ${slot}`, from, to);
+          addTrigger("ability_trigger", slot, `技能 ${slot} · 触发条件`, from ? a.abilityCombatTriggersMap?.[from] || [] : [], to ? b.abilityCombatTriggersMap?.[to] || [] : []);
+        }
+      }
     }
     if (labyrinth) return changes;
     let caps = { food: 3, drink: 3 };
     if (ignoreEmpty && itemDetails) {
-      const effectivePouch = be.pouch || (pouchIgnored ? ae.pouch : null);
-      if (!effectivePouch) caps = { food: 1, drink: 1 };
-      else {
-        const stats = itemDetails[effectivePouch.itemHrid]?.equipmentDetail?.combatStats;
-        if (stats) caps = { food: Math.min(3, 1 + (Number(stats.foodSlots) || 0)), drink: Math.min(3, 1 + (Number(stats.drinkSlots) || 0)) };
-      }
+      const effectivePouch = pouchCompatible || pouchIgnored ? ae.pouch : be.pouch;
+      caps = effectivePouch ? pouchCaps(effectivePouch, itemDetails) : { food: 1, drink: 1 };
     }
     for (const kind of combat ? ["food", "drink"] : b.actionTypeHrid ? ["drink"] : []) {
+      const aList = a[`${kind}ItemHrids`] || [], bList = b[`${kind}ItemHrids`] || [];
+      const activeCap = caps[kind];
+      const sameConsumables = ignoreEmpty && (() => {
+        const aActive = [], bActive = [];
+        for (let slot = 0; slot < 3; slot++) {
+          const av = aList[slot] || null, bv = bList[slot] || null;
+          if (slot < activeCap) {
+            if (av) aActive.push(av);
+            if (bv) bActive.push(bv);
+          } else if (bv) {
+            return false;
+          }
+        }
+        if (aActive.length !== bActive.length) return false;
+        if (!combat && kind === "drink") return stable([...aActive].sort()) === stable([...bActive].sort());
+        return stable(aActive) === stable(bActive);
+      })();
+      if (sameConsumables) {
+        if (combat) {
+          for (let slot = 0; slot < activeCap; slot++) {
+            const id = aList[slot] || null;
+            if (!id) continue;
+            const label = `${kind === "food" ? "食物" : "饮料"} ${slot + 1}`;
+            addTrigger(`${kind}_trigger`, slot, `${label} · 触发条件`, a.consumableCombatTriggersMap?.[id] || [], b.consumableCombatTriggersMap?.[id] || []);
+          }
+        }
+        continue;
+      }
       for (let slot = 0; slot < 3; slot++) {
-        const from = a[`${kind}ItemHrids`][slot] || null, to = b[`${kind}ItemHrids`][slot] || null;
-        if (ignoreEmpty && to === null && slot >= caps[kind]) continue;
+        const from = aList[slot] || null, to = bList[slot] || null;
+        if (ignoreEmpty && to === null && slot >= activeCap) continue;
         const label = `${kind === "food" ? "食物" : "饮料"} ${slot + 1}`;
         add(kind, slot, label, from, to);
-        if (combat) add(`${kind}_trigger`, slot, `${label} · 触发条件`, from ? a.consumableCombatTriggersMap?.[from] || [] : [], to ? b.consumableCombatTriggersMap?.[to] || [] : []);
+        if (combat) addTrigger(`${kind}_trigger`, slot, `${label} · 触发条件`, from ? a.consumableCombatTriggersMap?.[from] || [] : [], to ? b.consumableCombatTriggersMap?.[to] || [] : []);
       }
     }
     return changes;
   }
-  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
+
+  function sanitizeTriggers(triggers) {
+    return (Array.isArray(triggers) ? triggers : []).map(t => ({
+      dependencyHrid: t.dependencyHrid,
+      conditionHrid: t.conditionHrid,
+      comparatorHrid: t.comparatorHrid,
+      value: Number.isFinite(Number(t.value)) ? Math.trunc(Number(t.value)) : 0
+    }));
+  }
+  function planApply(current, target, options = null) {
+    const a = validate(current), b = validateSnapshot(target).raw;
+    const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
+    const abilityDetails = object(options?.abilityDetails) ? options.abilityDetails : null;
+    const comparatorDetails = object(options?.comparatorDetails) ? options.comparatorDetails : null;
+    const characterItemMap = options?.characterItemMap instanceof Map ? options.characterItemMap : null;
+    const characterAbilityMap = options?.characterAbilityMap instanceof Map ? options.characterAbilityMap : null;
+    const characterSkillMap = options?.characterSkillMap instanceof Map ? options.characterSkillMap : null;
+    const canUpdateSlot = options?.canUpdateSlot !== false;
+    const canUpdateOptions = options?.canUpdateOptions !== false;
+    const owned = indexOwnedItems(characterItemMap);
+    const changes = diff(a, target, {
+      ignoreHarmlessEmpty: true,
+      itemDetails,
+      comparatorDetails,
+      characterItemMap,
+      characterSkillMap
+    });
+    const ae = equipment(a);
+    const curCaps = itemDetails ? pouchCaps(ae.pouch, itemDetails) : { food: 3, drink: 3 };
+    const currentIsTwoHand = Boolean(
+      a.wearableMap["/item_locations/two_hand"] ||
+      (ae.main_hand && itemDetails?.[ae.main_hand.itemHrid]?.equipmentDetail?.type === "/equipment_types/two_hand")
+    );
+    const targetHasOffHand = Boolean(equipment(b).off_hand);
+    const rawSteps = [];
+
+    const checkLevelReqs = itemHrid => {
+      if (!characterSkillMap || !itemDetails) return "";
+      const reqs = itemDetails[itemHrid]?.equipmentDetail?.levelRequirements;
+      if (!Array.isArray(reqs)) return "";
+      for (const req of reqs) {
+        const cur = characterSkillMap.get(req.skillHrid)?.level;
+        if (Number.isFinite(cur) && cur < req.level) return "未满足装备等级要求";
+      }
+      return "";
+    };
+
+    for (const change of changes) {
+      if (change.kind === "setting") {
+        const blockedReason = !canUpdateOptions ? "当前页面暂不支持修改配装选项" : "";
+        rawSteps.push({
+          key: "setting:enhancement",
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: 10,
+          status: blockedReason ? "blocked" : "ready",
+          blockedReason,
+          call: "updateLoadout",
+          payload: {
+            id: a.id,
+            name: a.name,
+            isDefault: Boolean(a.isDefault),
+            suppressValidation: Boolean(a.suppressValidation),
+            useExactEnhancement: Boolean(change.to)
+          }
+        });
+        continue;
+      }
+
+      if (change.kind === "equipment") {
+        let blockedReason = !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "";
+        let slotKey = `/item_locations/${change.slot}`;
+        let itemIdentifier = "";
+        if (change.to === null) {
+          if (change.slot === "main_hand" && currentIsTwoHand) slotKey = "/item_locations/two_hand";
+        } else {
+          const itemHrid = change.to.itemHrid;
+          const isTwoHandItem = itemDetails?.[itemHrid]?.equipmentDetail?.type === "/equipment_types/two_hand" ||
+            (change.slot === "main_hand" && Boolean(b.wearableMap["/item_locations/two_hand"]));
+          if (change.slot === "main_hand" && isTwoHandItem) slotKey = "/item_locations/two_hand";
+          if (!blockedReason) blockedReason = checkLevelReqs(itemHrid);
+          if (!blockedReason && owned) {
+            const list = owned.equipmentByHrid.get(itemHrid) || [];
+            let picked = null;
+            if (Object.hasOwn(change.to, "enhancementLevel")) {
+              picked = list.find(entry => entry.enhancementLevel === change.to.enhancementLevel) || null;
+              if (!picked) blockedReason = list.length ? `缺少 +${change.to.enhancementLevel} 强化等级装备` : "背包与已装备中缺少该装备";
+            } else {
+              for (const entry of list) {
+                if (!picked || entry.enhancementLevel > picked.enhancementLevel) picked = entry;
+              }
+              if (!picked) blockedReason = "背包与已装备中缺少该装备";
+            }
+            if (picked) itemIdentifier = picked.hash;
+          } else if (!blockedReason) {
+            const rawHash = b.wearableMap[slotKey] || (change.slot === "main_hand" ? b.wearableMap["/item_locations/main_hand"] : "");
+            itemIdentifier = rawHash || "";
+            if (!itemIdentifier) blockedReason = "无法确定目标装备标识";
+          }
+        }
+        const orderIndex = EQUIPMENT_ORDER.indexOf(change.slot);
+        let priority = 30 + (orderIndex >= 0 ? orderIndex * 0.01 : 0.99);
+        if (change.slot === "pouch") priority = change.to ? 20 : 55;
+        else if (change.slot === "main_hand" && currentIsTwoHand && targetHasOffHand) priority = 25;
+        rawSteps.push({
+          key: `equipment:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority,
+          status: blockedReason ? "blocked" : "ready",
+          blockedReason,
+          call: "updateLoadoutSlot",
+          payload: { id: a.id, slotType: "equipment", slotKey, itemIdentifier }
+        });
+        continue;
+      }
+
+      if (change.kind === "ability") {
+        let blockedReason = !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "";
+        if (!blockedReason && !isSlotUnlockedByIntel(change.slot, characterSkillMap)) {
+          blockedReason = `需要智力 Lv.${ABILITY_SLOT_LEVELS[change.slot]} 解锁槽位`;
+        }
+        if (!blockedReason && change.to) {
+          if (characterAbilityMap && !characterAbilityMap.has(change.to)) {
+            blockedReason = "尚未学习该技能";
+          } else if (abilityDetails?.[change.to] && Boolean(abilityDetails[change.to].isSpecialAbility) !== (change.slot === 1)) {
+            blockedReason = "技能类型与槽位不匹配";
+          }
+        }
+        rawSteps.push({
+          key: `ability:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: (change.to === null ? 38 : 40) + change.slot * 0.01,
+          status: blockedReason ? "blocked" : "ready",
+          blockedReason,
+          call: "updateLoadoutSlot",
+          payload: { id: a.id, slotType: "ability", slotKey: String(change.slot), itemIdentifier: change.to || "" }
+        });
+        continue;
+      }
+
+      if (change.kind === "food" || change.kind === "drink") {
+        let blockedReason = !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "";
+        let needsPouch = false;
+        if (!blockedReason && change.to) {
+          if (change.slot >= curCaps[change.kind]) needsPouch = true;
+          if (owned && !owned.inventoryHrids.has(change.to)) {
+            blockedReason = "背包中缺少该消耗品";
+          } else if (itemDetails?.[change.to]?.consumableDetail?.usableInActionTypeMap && a.actionTypeHrid &&
+              !itemDetails[change.to].consumableDetail.usableInActionTypeMap[a.actionTypeHrid]) {
+            blockedReason = "该消耗品不适用于当前配装类型";
+          }
+        }
+        rawSteps.push({
+          key: `${change.kind}:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: (change.to === null ? 45 : 48) + (change.kind === "drink" ? 0.5 : 0) + change.slot * 0.01,
+          status: blockedReason ? "blocked" : needsPouch ? "waiting" : "ready",
+          blockedReason,
+          needsPouch,
+          call: "updateLoadoutSlot",
+          payload: { id: a.id, slotType: change.kind, slotKey: String(change.slot), itemIdentifier: change.to || "" }
+        });
+        continue;
+      }
+
+      if (change.kind.endsWith("_trigger")) {
+        rawSteps.push({
+          key: `${change.kind}:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: 60 + (change.kind === "food_trigger" ? 1 : change.kind === "drink_trigger" ? 2 : 0) + change.slot * 0.01,
+          status: "ready",
+          blockedReason: !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "",
+          call: "updateLoadoutSlot",
+          payload: null
+        });
+      }
+    }
+
+    const byKey = new Map(rawSteps.map(step => [step.key, step]));
+    const pouchStep = byKey.get("equipment:pouch");
+    const pouchUpgradesCaps = Boolean(pouchStep && pouchStep.status === "ready" && pouchStep.change.to);
+    const futureCaps = pouchUpgradesCaps ? pouchCaps(pouchStep.change.to, itemDetails) : curCaps;
+
+    const steps = [];
+    const seenTriggerKeys = new Set();
+    for (const step of rawSteps) {
+      if ((step.kind === "food" || step.kind === "drink") && step.needsPouch && step.status !== "blocked") {
+        if (pouchUpgradesCaps && step.slot < futureCaps[step.kind]) {
+          step.status = "waiting";
+          step.dependsOn = "equipment:pouch";
+        } else {
+          step.status = "blocked";
+          step.blockedReason = "当前食物袋槽位不足，需先装备更大的食物袋";
+        }
+      }
+      if (step.kind.endsWith("_trigger")) {
+        const baseKind = step.kind.slice(0, -"_trigger".length);
+        const curId = baseKind === "ability" ? (a.abilityMap?.[step.slot] || null) : (a[`${baseKind}ItemHrids`]?.[step.slot] || null);
+        const baseStep = byKey.get(`${baseKind}:${step.slot}`);
+        const tgtId = baseStep ? (baseStep.change.to || null) : curId;
+        // Clearing an outgoing slot automatically resolves its trigger difference.
+        if (!tgtId) continue;
+        const trigDedupKey = `${step.kind}:${tgtId}`;
+        if (seenTriggerKeys.has(trigDedupKey)) continue;
+        seenTriggerKeys.add(trigDedupKey);
+        const curMap = baseKind === "ability" ? a.abilityCombatTriggersMap : a.consumableCombatTriggersMap;
+        // If the target item/ability already carries matching triggers on this loadout, equipping it resolves both.
+        if (curId !== tgtId && triggersEqual(curMap?.[tgtId] || [], step.change.to, true, comparatorDetails)) continue;
+        step.payload = {
+          id: a.id,
+          slotType: step.kind,
+          slotKey: tgtId,
+          itemIdentifier: "",
+          combatTriggers: sanitizeTriggers(step.change.to)
+        };
+        if (step.blockedReason) {
+          step.status = "blocked";
+        } else if (curId !== tgtId) {
+          if (!baseStep || baseStep.status === "blocked") {
+            step.status = "blocked";
+            step.blockedReason = baseStep?.blockedReason ? `需先完成${baseStep.label}（${baseStep.blockedReason}）` : "需先更换对应槽位";
+          } else {
+            step.status = "waiting";
+            step.dependsOn = baseStep.key;
+          }
+        }
+      }
+      steps.push(step);
+    }
+
+    steps.sort((x, y) => x.priority - y.priority);
+    const nextStep = steps.find(step => step.status === "ready") || null;
+    const actionableCount = steps.filter(step => step.status === "ready" || step.status === "waiting").length;
+    const blockedSteps = steps.filter(step => step.status === "blocked");
+    return { changes, steps, nextStep, actionableCount, blockedSteps };
+  }
+  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, planApply, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
   if (typeof module !== "undefined" && module.exports) module.exports = app.Core;
 })(globalThis);

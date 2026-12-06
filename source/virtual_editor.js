@@ -44,6 +44,7 @@
     return {
       items: data.itemDetailMap,
       abilities: data.abilityDetailMap,
+      comparators: data.combatTriggerComparatorDetailMap || {},
       buffTypes: data.buffTypeDetailMap || {},
       skills: data.skillDetailMap || {},
       actionTypes: data.actionTypeDetailMap || {},

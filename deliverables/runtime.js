@@ -331,6 +331,74 @@
   const LIFE_SKILLS = new Set(["milking", "foraging", "woodcutting", "cheesesmithing", "crafting", "tailoring", "cooking", "brewing", "alchemy", "enhancing"]);
   const GATHERING_SKILLS = new Set(["milking", "foraging", "woodcutting"]);
   const UNIVERSAL_LIFE_STATS = new Set(["skillingSpeed", "skillingEfficiency", "skillingEssenceFind", "skillingRareFind", "skillingExperience", "taskSpeed"]);
+  const ABILITY_SLOT_LEVELS = { 1: 1, 2: 1, 3: 20, 4: 50, 5: 90 };
+  const NO_VALUE_COMPARATORS = new Set(["/combat_trigger_comparators/is_active", "/combat_trigger_comparators/is_inactive"]);
+  const EQUIPMENT_ORDER = Object.keys(EQUIPMENT);
+
+  function isEquipLocation(loc) {
+    if (typeof loc !== "string" || !loc.startsWith("/item_locations/")) return false;
+    const slot = loc.slice("/item_locations/".length);
+    return slot === "two_hand" || Object.hasOwn(EQUIPMENT, slot);
+  }
+  function indexOwnedItems(characterItemMap) {
+    if (!(characterItemMap instanceof Map)) return null;
+    const equipmentByHrid = new Map(), maxEnhancement = new Map(), inventoryHrids = new Set();
+    for (const [hash, entry] of characterItemMap) {
+      if (!entry || typeof entry.itemHrid !== "string") continue;
+      const loc = entry.itemLocationHrid;
+      const inInventory = loc === "/item_locations/inventory";
+      const count = inInventory ? Number(entry.count || 0) : (entry.count === undefined ? 1 : Number(entry.count));
+      if (count <= 0) continue;
+      if (inInventory) inventoryHrids.add(entry.itemHrid);
+      if (inInventory || isEquipLocation(loc)) {
+        const enh = Number.isSafeInteger(entry.enhancementLevel) ? entry.enhancementLevel : 0;
+        const list = equipmentByHrid.get(entry.itemHrid) || [];
+        list.push({ hash: typeof entry.hash === "string" && entry.hash ? entry.hash : hash, item: entry, enhancementLevel: enh, inInventory });
+        equipmentByHrid.set(entry.itemHrid, list);
+        if (!maxEnhancement.has(entry.itemHrid) || enh > maxEnhancement.get(entry.itemHrid)) {
+          maxEnhancement.set(entry.itemHrid, enh);
+        }
+      }
+    }
+    return { equipmentByHrid, maxEnhancement, inventoryHrids };
+  }
+  function pouchCaps(pouch, itemDetails) {
+    if (!pouch || !itemDetails) return { food: 1, drink: 1 };
+    const stats = itemDetails[pouch.itemHrid]?.equipmentDetail?.combatStats;
+    if (!object(stats)) return { food: 1, drink: 1 };
+    return {
+      food: Math.min(3, 1 + (Number(stats.foodSlots) || 0)),
+      drink: Math.min(3, 1 + (Number(stats.drinkSlots) || 0))
+    };
+  }
+  function comparatorAllowsValue(comparatorHrid, comparatorDetails) {
+    if (object(comparatorDetails) && object(comparatorDetails[comparatorHrid])) {
+      return Boolean(comparatorDetails[comparatorHrid].allowValue);
+    }
+    return !NO_VALUE_COMPARATORS.has(comparatorHrid);
+  }
+  function normalizeTriggerEntry(trigger, comparatorDetails) {
+    const out = copy(trigger);
+    if (!comparatorAllowsValue(out.comparatorHrid, comparatorDetails)) out.value = 0;
+    else out.value = Number(out.value) || 0;
+    return out;
+  }
+  function triggersEqual(fromList, toList, ignoreEmpty, comparatorDetails) {
+    const a = Array.isArray(fromList) ? fromList : [];
+    const b = Array.isArray(toList) ? toList : [];
+    if (!ignoreEmpty) return stable(a) === stable(b);
+    if (a.length !== b.length) return false;
+    if (!a.length) return true;
+    const normA = a.map(t => stable(normalizeTriggerEntry(t, comparatorDetails))).sort();
+    const normB = b.map(t => stable(normalizeTriggerEntry(t, comparatorDetails))).sort();
+    return stable(normA) === stable(normB);
+  }
+  function isSlotUnlockedByIntel(slot, characterSkillMap) {
+    if (!(characterSkillMap instanceof Map)) return true;
+    const intel = characterSkillMap.get("/skills/intelligence")?.level;
+    if (!Number.isFinite(intel)) return true;
+    return intel >= (ABILITY_SLOT_LEVELS[slot] || 1);
+  }
   function diff(current, target, options = null) {
     const a = validate(current), b = validateSnapshot(target).raw, changes = [];
     if (a.id !== b.id || (a.actionTypeHrid || "") !== (b.actionTypeHrid || ""))
@@ -339,6 +407,9 @@
     const labyrinth = isLabyrinthLoadout(b);
     const ignoreEmpty = Boolean(options?.ignoreHarmlessEmpty);
     const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
+    const comparatorDetails = object(options?.comparatorDetails) ? options.comparatorDetails : null;
+    const characterSkillMap = options?.characterSkillMap instanceof Map ? options.characterSkillMap : null;
+    const owned = ignoreEmpty ? indexOwnedItems(options?.characterItemMap) : null;
     const actionSkill = typeof b.actionTypeHrid === "string" && b.actionTypeHrid.startsWith("/action_types/")
       ? b.actionTypeHrid.slice("/action_types/".length) : "";
     const isSingleLife = LIFE_SKILLS.has(actionSkill);
@@ -347,90 +418,460 @@
     const add = (kind, slot, label, from, to) => {
       if (stable(from) !== stable(to)) changes.push({ kind, slot, label, from, to });
     };
-    add("setting", "enhancement", "强化选择", a.useExactEnhancement, b.useExactEnhancement);
+    const addTrigger = (kind, slot, label, from, to) => {
+      if (!triggersEqual(from, to, ignoreEmpty, comparatorDetails)) changes.push({ kind, slot, label, from, to });
+    };
     const ae = equipment(a), be = equipment(b);
+    const isSkippedEquipment = key =>
+      (labyrinth && labyrinthPersonalSlots.includes(key)) ||
+      (key === "back" && inheritsLabyrinthCape(b)) ||
+      (ignoreEmpty && labyrinth && key === "pouch" && !be.pouch);
     const isTwoHandTarget = Boolean(
       b.wearableMap["/item_locations/two_hand"] ||
       (be.main_hand && itemDetails?.[be.main_hand.itemHrid]?.equipmentDetail?.type === "/equipment_types/two_hand")
     );
-    const isHarmlessEmptyPouch = currentPouch => {
-      if (!currentPouch) return true;
-      const detail = itemDetails?.[currentPouch.itemHrid]?.equipmentDetail;
-      if (!detail) return true;
-      if (object(detail.combatStats)) {
-        for (const [stat, val] of Object.entries(detail.combatStats)) {
-          if (!val || stat === "foodSlots" || stat === "drinkSlots") continue;
+    const effectivePouchStats = (gear, useHighest) => {
+      const detail = itemDetails?.[gear.itemHrid]?.equipmentDetail;
+      if (!detail) return null;
+      const enh = (useHighest && owned?.maxEnhancement.has(gear.itemHrid)
+        ? owned.maxEnhancement.get(gear.itemHrid) : gear.enhancementLevel) || 0;
+      const out = {};
+      const collect = (base, bonus, prefix) => {
+        if (!object(base) && !object(bonus)) return;
+        const keys = new Set([...(object(base) ? Object.keys(base) : []), ...(enh > 0 && object(bonus) ? Object.keys(bonus) : [])]);
+        for (const stat of keys) {
+          if (stat === "foodSlots" || stat === "drinkSlots") continue;
           if (stat === "drinkConcentration" && !targetHasDrinks) continue;
           if (stat === "foodHaste" && (!combat || !targetHasFood)) continue;
-          return false;
+          const bVal = object(base) ? base[stat] : 0;
+          const eVal = enh > 0 && object(bonus) ? bonus[stat] : 0;
+          if ((typeof bVal === "number" && bVal !== 0) || (typeof eVal === "number" && eVal !== 0)) {
+            out[`${prefix}:${stat}`] = [Number(bVal) || 0, enh > 0 ? Number(eVal) || 0 : 0, enh];
+          } else if (typeof bVal !== "number" && bVal) {
+            out[`${prefix}:${stat}`] = bVal;
+          }
         }
-      }
-      if (!combat && object(detail.noncombatStats)) {
-        for (const [stat, val] of Object.entries(detail.noncombatStats)) {
-          if (!val) continue;
+      };
+      collect(detail.combatStats, detail.combatEnhancementBonuses, "c");
+      if (!combat) collect(detail.noncombatStats, detail.noncombatEnhancementBonuses, "n");
+      return out;
+    };
+    const isHarmlessEmptyPouch = currentPouch => {
+      if (!currentPouch) return true;
+      if (!itemDetails?.[currentPouch.itemHrid]?.equipmentDetail) return true;
+      const stats = effectivePouchStats(currentPouch, !a.useExactEnhancement);
+      return Boolean(stats && Object.keys(stats).length === 0);
+    };
+    const isCompatiblePouch = (currentPouch, targetPouch) => {
+      if (!currentPouch || !targetPouch || !itemDetails) return false;
+      if (!itemDetails[currentPouch.itemHrid]?.equipmentDetail || !itemDetails[targetPouch.itemHrid]?.equipmentDetail) return false;
+      const curStats = effectivePouchStats(currentPouch, !a.useExactEnhancement), tgtStats = effectivePouchStats(targetPouch, !b.useExactEnhancement);
+      if (!curStats || !tgtStats || stable(curStats) !== stable(tgtStats)) return false;
+      const curCaps = pouchCaps(currentPouch, itemDetails);
+      const maxUsed = list => {
+        if (!Array.isArray(list)) return 0;
+        let last = -1;
+        list.forEach((v, idx) => { if (v) last = idx; });
+        return last + 1;
+      };
+      const needFood = combat ? maxUsed(b.foodItemHrids) : 0;
+      const needDrink = b.actionTypeHrid ? maxUsed(b.drinkItemHrids) : 0;
+      return curCaps.food >= needFood && curCaps.drink >= needDrink;
+    };
+    const pouchIgnored = ignoreEmpty && !be.pouch && (labyrinth || isHarmlessEmptyPouch(ae.pouch));
+    const pouchCompatible = ignoreEmpty && Boolean(ae.pouch && be.pouch && ae.pouch.itemHrid !== be.pouch.itemHrid && isCompatiblePouch(ae.pouch, be.pouch));
+    // Simulator imports force useExactEnhancement=true; if the player uses "highest enhancement"
+    // and their highest owned level of every target item already equals the target level, switching
+    // the checkbox changes nothing in practice.
+    const keepHighestEnhancement = Boolean(
+      ignoreEmpty && !a.useExactEnhancement && b.useExactEnhancement && owned &&
+      Object.entries(be).every(([key, gear]) => {
+        if (!gear || isSkippedEquipment(key) || (key === "pouch" && pouchCompatible)) return true;
+        return owned.maxEnhancement.get(gear.itemHrid) === gear.enhancementLevel;
+      })
+    );
+    const effectiveExact = b.useExactEnhancement && !keepHighestEnhancement;
+    if (!keepHighestEnhancement) add("setting", "enhancement", "强化选择", a.useExactEnhancement, b.useExactEnhancement);
+    const isZeroCombatItem = gear => {
+      if (!gear || !itemDetails) return false;
+      const detail = itemDetails[gear.itemHrid]?.equipmentDetail;
+      if (!detail) return false;
+      const enh = gear.enhancementLevel || 0;
+      const checkMap = map => {
+        if (!object(map)) return true;
+        for (const [stat, val] of Object.entries(map)) {
+          if (!val || stat === "foodSlots" || stat === "drinkSlots") continue;
           if (stat === "drinkConcentration" && !targetHasDrinks) continue;
+          if (stat === "foodHaste" && !targetHasFood) continue;
+          if (Array.isArray(val) && !val.length) continue;
           return false;
         }
-      }
-      return true;
+        return true;
+      };
+      return checkMap(detail.combatStats) && (enh <= 0 || checkMap(detail.combatEnhancementBonuses));
     };
-    const affectsLifeSkill = (itemHrid, skill) => {
-      const detail = itemDetails?.[itemHrid];
+    const affectsLifeSkill = (gear, skill) => {
+      const detail = itemDetails?.[gear.itemHrid];
       if (!detail) return true;
-      const stats = detail.equipmentDetail?.noncombatStats;
-      if (!object(stats)) return false;
-      for (const [stat, val] of Object.entries(stats)) {
-        if (!val) continue;
-        if (UNIVERSAL_LIFE_STATS.has(stat)) return true;
-        if (stat === "drinkConcentration" && targetHasDrinks) return true;
-        if (stat === "gatheringQuantity" && GATHERING_SKILLS.has(skill)) return true;
-        if (stat === "enhancingSuccess" && skill === "enhancing") return true;
-        if (stat.startsWith(skill)) return true;
-      }
-      return false;
+      const enh = gear.enhancementLevel || 0;
+      const checkStats = stats => {
+        if (!object(stats)) return false;
+        for (const [stat, val] of Object.entries(stats)) {
+          if (!val) continue;
+          if (UNIVERSAL_LIFE_STATS.has(stat)) return true;
+          if (stat === "drinkConcentration" && targetHasDrinks) return true;
+          if (stat === "gatheringQuantity" && GATHERING_SKILLS.has(skill)) return true;
+          if (stat === "enhancingSuccess" && skill === "enhancing") return true;
+          if (stat.startsWith(skill)) return true;
+        }
+        return false;
+      };
+      return checkStats(detail.equipmentDetail?.noncombatStats) ||
+        (enh > 0 && checkStats(detail.equipmentDetail?.noncombatEnhancementBonuses));
     };
-    const pouchIgnored = ignoreEmpty && !be.pouch && isHarmlessEmptyPouch(ae.pouch);
     for (const key of new Set([...Object.keys(ae), ...Object.keys(be)])) {
-      if (labyrinth && labyrinthPersonalSlots.includes(key)) continue;
-      if (key === "back" && inheritsLabyrinthCape(b)) continue;
-      const normalize = v => v ? { itemHrid: v.itemHrid, ...(b.useExactEnhancement ? { enhancementLevel: v.enhancementLevel } : {}) } : null;
+      if (isSkippedEquipment(key)) continue;
+      if (key === "pouch" && pouchCompatible) continue;
+      const normalize = v => v ? { itemHrid: v.itemHrid, ...(effectiveExact ? { enhancementLevel: v.enhancementLevel } : {}) } : null;
       const from = normalize(ae[key]), to = normalize(be[key]);
       if (ignoreEmpty && to === null && from !== null) {
         if (key === "off_hand" && isTwoHandTarget) continue;
         if (key === "trinket") continue;
         if (key === "pouch" && pouchIgnored) continue;
+        if (combat && itemDetails && isZeroCombatItem(ae[key])) continue;
         if (isSingleLife && key.endsWith("_tool") && key !== `${actionSkill}_tool`) continue;
-        if (isSingleLife && itemDetails && !affectsLifeSkill(from.itemHrid, actionSkill)) continue;
+        if (isSingleLife && itemDetails && !affectsLifeSkill(ae[key], actionSkill)) continue;
       }
       add("equipment", key, EQUIPMENT[key] || key, from, to);
     }
-    if (combat) for (let slot = 1; slot <= 5; slot++) {
-      const from = a.abilityMap[slot] || null, to = b.abilityMap[slot] || null;
-      add("ability", slot, `技能 ${slot}`, from, to);
-      add("ability_trigger", slot, `技能 ${slot} · 触发条件`, from ? a.abilityCombatTriggersMap?.[from] || [] : [], to ? b.abilityCombatTriggersMap?.[to] || [] : []);
+    if (combat) {
+      const a1 = a.abilityMap[1] || null, b1 = b.abilityMap[1] || null;
+      add("ability", 1, "技能 1", a1, b1);
+      addTrigger("ability_trigger", 1, "技能 1 · 触发条件", a1 ? a.abilityCombatTriggersMap?.[a1] || [] : [], b1 ? b.abilityCombatTriggersMap?.[b1] || [] : []);
+      const normalSlots = [2, 3, 4, 5];
+      const normalSameOrder = ignoreEmpty && (() => {
+        const aEntries = [], bList = [];
+        for (const slot of normalSlots) {
+          const av = a.abilityMap[slot] || null, bv = b.abilityMap[slot] || null;
+          if (av) {
+            if (!isSlotUnlockedByIntel(slot, characterSkillMap)) return false;
+            aEntries.push({ slot, id: av });
+          }
+          if (bv) bList.push(bv);
+        }
+        return aEntries.length === bList.length && aEntries.every((entry, idx) => entry.id === bList[idx]);
+      })();
+      if (normalSameOrder) {
+        for (const slot of normalSlots) {
+          const id = a.abilityMap[slot] || null;
+          if (!id) continue;
+          addTrigger("ability_trigger", slot, `技能 ${slot} · 触发条件`, a.abilityCombatTriggersMap?.[id] || [], b.abilityCombatTriggersMap?.[id] || []);
+        }
+      } else {
+        for (const slot of normalSlots) {
+          const from = a.abilityMap[slot] || null, to = b.abilityMap[slot] || null;
+          if (ignoreEmpty && to === null && !isSlotUnlockedByIntel(slot, characterSkillMap)) continue;
+          add("ability", slot, `技能 ${slot}`, from, to);
+          addTrigger("ability_trigger", slot, `技能 ${slot} · 触发条件`, from ? a.abilityCombatTriggersMap?.[from] || [] : [], to ? b.abilityCombatTriggersMap?.[to] || [] : []);
+        }
+      }
     }
     if (labyrinth) return changes;
     let caps = { food: 3, drink: 3 };
     if (ignoreEmpty && itemDetails) {
-      const effectivePouch = be.pouch || (pouchIgnored ? ae.pouch : null);
-      if (!effectivePouch) caps = { food: 1, drink: 1 };
-      else {
-        const stats = itemDetails[effectivePouch.itemHrid]?.equipmentDetail?.combatStats;
-        if (stats) caps = { food: Math.min(3, 1 + (Number(stats.foodSlots) || 0)), drink: Math.min(3, 1 + (Number(stats.drinkSlots) || 0)) };
-      }
+      const effectivePouch = pouchCompatible || pouchIgnored ? ae.pouch : be.pouch;
+      caps = effectivePouch ? pouchCaps(effectivePouch, itemDetails) : { food: 1, drink: 1 };
     }
     for (const kind of combat ? ["food", "drink"] : b.actionTypeHrid ? ["drink"] : []) {
+      const aList = a[`${kind}ItemHrids`] || [], bList = b[`${kind}ItemHrids`] || [];
+      const activeCap = caps[kind];
+      const sameConsumables = ignoreEmpty && (() => {
+        const aActive = [], bActive = [];
+        for (let slot = 0; slot < 3; slot++) {
+          const av = aList[slot] || null, bv = bList[slot] || null;
+          if (slot < activeCap) {
+            if (av) aActive.push(av);
+            if (bv) bActive.push(bv);
+          } else if (bv) {
+            return false;
+          }
+        }
+        if (aActive.length !== bActive.length) return false;
+        if (!combat && kind === "drink") return stable([...aActive].sort()) === stable([...bActive].sort());
+        return stable(aActive) === stable(bActive);
+      })();
+      if (sameConsumables) {
+        if (combat) {
+          for (let slot = 0; slot < activeCap; slot++) {
+            const id = aList[slot] || null;
+            if (!id) continue;
+            const label = `${kind === "food" ? "食物" : "饮料"} ${slot + 1}`;
+            addTrigger(`${kind}_trigger`, slot, `${label} · 触发条件`, a.consumableCombatTriggersMap?.[id] || [], b.consumableCombatTriggersMap?.[id] || []);
+          }
+        }
+        continue;
+      }
       for (let slot = 0; slot < 3; slot++) {
-        const from = a[`${kind}ItemHrids`][slot] || null, to = b[`${kind}ItemHrids`][slot] || null;
-        if (ignoreEmpty && to === null && slot >= caps[kind]) continue;
+        const from = aList[slot] || null, to = bList[slot] || null;
+        if (ignoreEmpty && to === null && slot >= activeCap) continue;
         const label = `${kind === "food" ? "食物" : "饮料"} ${slot + 1}`;
         add(kind, slot, label, from, to);
-        if (combat) add(`${kind}_trigger`, slot, `${label} · 触发条件`, from ? a.consumableCombatTriggersMap?.[from] || [] : [], to ? b.consumableCombatTriggersMap?.[to] || [] : []);
+        if (combat) addTrigger(`${kind}_trigger`, slot, `${label} · 触发条件`, from ? a.consumableCombatTriggersMap?.[from] || [] : [], to ? b.consumableCombatTriggersMap?.[to] || [] : []);
       }
     }
     return changes;
   }
-  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
+
+  function sanitizeTriggers(triggers) {
+    return (Array.isArray(triggers) ? triggers : []).map(t => ({
+      dependencyHrid: t.dependencyHrid,
+      conditionHrid: t.conditionHrid,
+      comparatorHrid: t.comparatorHrid,
+      value: Number.isFinite(Number(t.value)) ? Math.trunc(Number(t.value)) : 0
+    }));
+  }
+  function planApply(current, target, options = null) {
+    const a = validate(current), b = validateSnapshot(target).raw;
+    const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
+    const abilityDetails = object(options?.abilityDetails) ? options.abilityDetails : null;
+    const comparatorDetails = object(options?.comparatorDetails) ? options.comparatorDetails : null;
+    const characterItemMap = options?.characterItemMap instanceof Map ? options.characterItemMap : null;
+    const characterAbilityMap = options?.characterAbilityMap instanceof Map ? options.characterAbilityMap : null;
+    const characterSkillMap = options?.characterSkillMap instanceof Map ? options.characterSkillMap : null;
+    const canUpdateSlot = options?.canUpdateSlot !== false;
+    const canUpdateOptions = options?.canUpdateOptions !== false;
+    const owned = indexOwnedItems(characterItemMap);
+    const changes = diff(a, target, {
+      ignoreHarmlessEmpty: true,
+      itemDetails,
+      comparatorDetails,
+      characterItemMap,
+      characterSkillMap
+    });
+    const ae = equipment(a);
+    const curCaps = itemDetails ? pouchCaps(ae.pouch, itemDetails) : { food: 3, drink: 3 };
+    const currentIsTwoHand = Boolean(
+      a.wearableMap["/item_locations/two_hand"] ||
+      (ae.main_hand && itemDetails?.[ae.main_hand.itemHrid]?.equipmentDetail?.type === "/equipment_types/two_hand")
+    );
+    const targetHasOffHand = Boolean(equipment(b).off_hand);
+    const rawSteps = [];
+
+    const checkLevelReqs = itemHrid => {
+      if (!characterSkillMap || !itemDetails) return "";
+      const reqs = itemDetails[itemHrid]?.equipmentDetail?.levelRequirements;
+      if (!Array.isArray(reqs)) return "";
+      for (const req of reqs) {
+        const cur = characterSkillMap.get(req.skillHrid)?.level;
+        if (Number.isFinite(cur) && cur < req.level) return "未满足装备等级要求";
+      }
+      return "";
+    };
+
+    for (const change of changes) {
+      if (change.kind === "setting") {
+        const blockedReason = !canUpdateOptions ? "当前页面暂不支持修改配装选项" : "";
+        rawSteps.push({
+          key: "setting:enhancement",
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: 10,
+          status: blockedReason ? "blocked" : "ready",
+          blockedReason,
+          call: "updateLoadout",
+          payload: {
+            id: a.id,
+            name: a.name,
+            isDefault: Boolean(a.isDefault),
+            suppressValidation: Boolean(a.suppressValidation),
+            useExactEnhancement: Boolean(change.to)
+          }
+        });
+        continue;
+      }
+
+      if (change.kind === "equipment") {
+        let blockedReason = !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "";
+        let slotKey = `/item_locations/${change.slot}`;
+        let itemIdentifier = "";
+        if (change.to === null) {
+          if (change.slot === "main_hand" && currentIsTwoHand) slotKey = "/item_locations/two_hand";
+        } else {
+          const itemHrid = change.to.itemHrid;
+          const isTwoHandItem = itemDetails?.[itemHrid]?.equipmentDetail?.type === "/equipment_types/two_hand" ||
+            (change.slot === "main_hand" && Boolean(b.wearableMap["/item_locations/two_hand"]));
+          if (change.slot === "main_hand" && isTwoHandItem) slotKey = "/item_locations/two_hand";
+          if (!blockedReason) blockedReason = checkLevelReqs(itemHrid);
+          if (!blockedReason && owned) {
+            const list = owned.equipmentByHrid.get(itemHrid) || [];
+            let picked = null;
+            if (Object.hasOwn(change.to, "enhancementLevel")) {
+              picked = list.find(entry => entry.enhancementLevel === change.to.enhancementLevel) || null;
+              if (!picked) blockedReason = list.length ? `缺少 +${change.to.enhancementLevel} 强化等级装备` : "背包与已装备中缺少该装备";
+            } else {
+              for (const entry of list) {
+                if (!picked || entry.enhancementLevel > picked.enhancementLevel) picked = entry;
+              }
+              if (!picked) blockedReason = "背包与已装备中缺少该装备";
+            }
+            if (picked) itemIdentifier = picked.hash;
+          } else if (!blockedReason) {
+            const rawHash = b.wearableMap[slotKey] || (change.slot === "main_hand" ? b.wearableMap["/item_locations/main_hand"] : "");
+            itemIdentifier = rawHash || "";
+            if (!itemIdentifier) blockedReason = "无法确定目标装备标识";
+          }
+        }
+        const orderIndex = EQUIPMENT_ORDER.indexOf(change.slot);
+        let priority = 30 + (orderIndex >= 0 ? orderIndex * 0.01 : 0.99);
+        if (change.slot === "pouch") priority = change.to ? 20 : 55;
+        else if (change.slot === "main_hand" && currentIsTwoHand && targetHasOffHand) priority = 25;
+        rawSteps.push({
+          key: `equipment:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority,
+          status: blockedReason ? "blocked" : "ready",
+          blockedReason,
+          call: "updateLoadoutSlot",
+          payload: { id: a.id, slotType: "equipment", slotKey, itemIdentifier }
+        });
+        continue;
+      }
+
+      if (change.kind === "ability") {
+        let blockedReason = !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "";
+        if (!blockedReason && !isSlotUnlockedByIntel(change.slot, characterSkillMap)) {
+          blockedReason = `需要智力 Lv.${ABILITY_SLOT_LEVELS[change.slot]} 解锁槽位`;
+        }
+        if (!blockedReason && change.to) {
+          if (characterAbilityMap && !characterAbilityMap.has(change.to)) {
+            blockedReason = "尚未学习该技能";
+          } else if (abilityDetails?.[change.to] && Boolean(abilityDetails[change.to].isSpecialAbility) !== (change.slot === 1)) {
+            blockedReason = "技能类型与槽位不匹配";
+          }
+        }
+        rawSteps.push({
+          key: `ability:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: (change.to === null ? 38 : 40) + change.slot * 0.01,
+          status: blockedReason ? "blocked" : "ready",
+          blockedReason,
+          call: "updateLoadoutSlot",
+          payload: { id: a.id, slotType: "ability", slotKey: String(change.slot), itemIdentifier: change.to || "" }
+        });
+        continue;
+      }
+
+      if (change.kind === "food" || change.kind === "drink") {
+        let blockedReason = !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "";
+        let needsPouch = false;
+        if (!blockedReason && change.to) {
+          if (change.slot >= curCaps[change.kind]) needsPouch = true;
+          if (owned && !owned.inventoryHrids.has(change.to)) {
+            blockedReason = "背包中缺少该消耗品";
+          } else if (itemDetails?.[change.to]?.consumableDetail?.usableInActionTypeMap && a.actionTypeHrid &&
+              !itemDetails[change.to].consumableDetail.usableInActionTypeMap[a.actionTypeHrid]) {
+            blockedReason = "该消耗品不适用于当前配装类型";
+          }
+        }
+        rawSteps.push({
+          key: `${change.kind}:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: (change.to === null ? 45 : 48) + (change.kind === "drink" ? 0.5 : 0) + change.slot * 0.01,
+          status: blockedReason ? "blocked" : needsPouch ? "waiting" : "ready",
+          blockedReason,
+          needsPouch,
+          call: "updateLoadoutSlot",
+          payload: { id: a.id, slotType: change.kind, slotKey: String(change.slot), itemIdentifier: change.to || "" }
+        });
+        continue;
+      }
+
+      if (change.kind.endsWith("_trigger")) {
+        rawSteps.push({
+          key: `${change.kind}:${change.slot}`,
+          kind: change.kind,
+          slot: change.slot,
+          label: change.label,
+          change,
+          priority: 60 + (change.kind === "food_trigger" ? 1 : change.kind === "drink_trigger" ? 2 : 0) + change.slot * 0.01,
+          status: "ready",
+          blockedReason: !canUpdateSlot ? "当前页面暂不支持修改配装槽位" : "",
+          call: "updateLoadoutSlot",
+          payload: null
+        });
+      }
+    }
+
+    const byKey = new Map(rawSteps.map(step => [step.key, step]));
+    const pouchStep = byKey.get("equipment:pouch");
+    const pouchUpgradesCaps = Boolean(pouchStep && pouchStep.status === "ready" && pouchStep.change.to);
+    const futureCaps = pouchUpgradesCaps ? pouchCaps(pouchStep.change.to, itemDetails) : curCaps;
+
+    const steps = [];
+    const seenTriggerKeys = new Set();
+    for (const step of rawSteps) {
+      if ((step.kind === "food" || step.kind === "drink") && step.needsPouch && step.status !== "blocked") {
+        if (pouchUpgradesCaps && step.slot < futureCaps[step.kind]) {
+          step.status = "waiting";
+          step.dependsOn = "equipment:pouch";
+        } else {
+          step.status = "blocked";
+          step.blockedReason = "当前食物袋槽位不足，需先装备更大的食物袋";
+        }
+      }
+      if (step.kind.endsWith("_trigger")) {
+        const baseKind = step.kind.slice(0, -"_trigger".length);
+        const curId = baseKind === "ability" ? (a.abilityMap?.[step.slot] || null) : (a[`${baseKind}ItemHrids`]?.[step.slot] || null);
+        const baseStep = byKey.get(`${baseKind}:${step.slot}`);
+        const tgtId = baseStep ? (baseStep.change.to || null) : curId;
+        // Clearing an outgoing slot automatically resolves its trigger difference.
+        if (!tgtId) continue;
+        const trigDedupKey = `${step.kind}:${tgtId}`;
+        if (seenTriggerKeys.has(trigDedupKey)) continue;
+        seenTriggerKeys.add(trigDedupKey);
+        const curMap = baseKind === "ability" ? a.abilityCombatTriggersMap : a.consumableCombatTriggersMap;
+        // If the target item/ability already carries matching triggers on this loadout, equipping it resolves both.
+        if (curId !== tgtId && triggersEqual(curMap?.[tgtId] || [], step.change.to, true, comparatorDetails)) continue;
+        step.payload = {
+          id: a.id,
+          slotType: step.kind,
+          slotKey: tgtId,
+          itemIdentifier: "",
+          combatTriggers: sanitizeTriggers(step.change.to)
+        };
+        if (step.blockedReason) {
+          step.status = "blocked";
+        } else if (curId !== tgtId) {
+          if (!baseStep || baseStep.status === "blocked") {
+            step.status = "blocked";
+            step.blockedReason = baseStep?.blockedReason ? `需先完成${baseStep.label}（${baseStep.blockedReason}）` : "需先更换对应槽位";
+          } else {
+            step.status = "waiting";
+            step.dependsOn = baseStep.key;
+          }
+        }
+      }
+      steps.push(step);
+    }
+
+    steps.sort((x, y) => x.priority - y.priority);
+    const nextStep = steps.find(step => step.status === "ready") || null;
+    const actionableCount = steps.filter(step => step.status === "ready" || step.status === "waiting").length;
+    const blockedSteps = steps.filter(step => step.status === "blocked");
+    return { changes, steps, nextStep, actionableCount, blockedSteps };
+  }
+  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, planApply, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
   if (typeof module !== "undefined" && module.exports) module.exports = app.Core;
 })(globalThis);
 
@@ -2260,6 +2701,7 @@
     return {
       items: data.itemDetailMap,
       abilities: data.abilityDetailMap,
+      comparators: data.combatTriggerComparatorDetailMap || {},
       buffTypes: data.buffTypeDetailMap || {},
       skills: data.skillDetailMap || {},
       actionTypes: data.actionTypeDetailMap || {},
@@ -4648,18 +5090,30 @@
     document.head.append(style);
   }
 
-  function itemDetails() {
+  function clientData() {
     try {
       const game = gameRuntime();
-      if (app.VirtualDraft?.catalog) return app.VirtualDraft.catalog(game?.codec, game?.sprites).items;
+      if (app.VirtualDraft?.catalog) {
+        const cat = app.VirtualDraft.catalog(game?.codec, game?.sprites);
+        return { items: cat.items || null, abilities: cat.abilities || null, comparators: cat.comparators || null };
+      }
       const raw = root.localStorage.getItem("initClientData");
       if (!raw) return null;
       const text = raw.trimStart().startsWith("{") ? raw : game?.codec?.decompressFromUTF16(raw);
-      return text ? JSON.parse(text).itemDetailMap || null : null;
+      if (!text) return null;
+      const parsed = JSON.parse(text);
+      return {
+        items: parsed.itemDetailMap || null,
+        abilities: parsed.abilityDetailMap || null,
+        comparators: parsed.combatTriggerComparatorDetailMap || null
+      };
     } catch (_) { return null; }
   }
+  function itemDetails() {
+    return clientData()?.items || null;
+  }
 
-  app.Overview = Object.freeze({ start, sync, currentScene, itemDetails });
+  app.Overview = Object.freeze({ start, sync, currentScene, itemDetails, clientData });
 })(globalThis);
 
 // ---- planner-game-reader.js ----
@@ -6663,13 +7117,14 @@
   if (app.started) return;
   app.started = true;
   const { Core, Adapter, Store } = app;
-  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Workspace header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n#scene-title {\n  display: flex;\n  align-items: center;\n  min-height: 30px;\n  margin: 0;\n  padding: 4px 10px 6px;\n  font: inherit;\n  font-weight: 500;\n  color: #ffffff;\n}\n.active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error { color: var(--scene-warn); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
+  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Workspace header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n#scene-title {\n  display: flex;\n  align-items: center;\n  min-height: 30px;\n  margin: 0;\n  padding: 4px 10px 6px;\n  font: inherit;\n  font-weight: 500;\n  color: #ffffff;\n}\n.active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.apply-bar {\n  display: grid;\n  gap: 4px;\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.apply-btn {\n  width: 100%;\n  min-height: 32px;\n  font-weight: 600;\n  text-align: center;\n}\n.apply-btn.is-pending {\n  opacity: 0.78;\n  cursor: progress;\n}\n.apply-hint {\n  font-size: 0.85em;\n  color: var(--scene-muted);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  min-height: 1.4em;\n}\n.apply-hint.is-warn { color: var(--scene-warn); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.blocked-tag { color: var(--scene-danger); font-size: 0.82em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error { color: var(--scene-warn); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
   let mounted = null, context = null, rows = [], selectedId = null, busy = false, undo = null, confirmation = null;
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
   const markers = new Map(), pickerGuides = new Map();
   let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
-  let cachedDiffKey = "", cachedDiff = null, pickerFrame = 0;
+  let cachedDiffKey = "", cachedPlan = null, cachedItemMap = null, cachedAbilityMap = null, pickerFrame = 0;
+  let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-loadout-scenes") : null;
 
@@ -6738,9 +7193,15 @@
     for (const { host } of markers.values()) host.remove();
     markers.clear();
   }
+  function clearPendingApply() {
+    pendingApply = null;
+    clearInterval(applyPollTimer); applyPollTimer = null;
+    clearTimeout(applyTimeoutTimer); applyTimeoutTimer = null;
+  }
   function detach() {
     loading++;
     clearTimeout(messageTimer);
+    clearPendingApply();
     clearHighlights();
     mounted?.host.remove();
     mounted = null;
@@ -6752,7 +7213,9 @@
     confirmation = null;
     diffOpen = false;
     cachedDiffKey = "";
-    cachedDiff = null;
+    cachedPlan = null;
+    cachedItemMap = null;
+    cachedAbilityMap = null;
     if (pickerFrame) { cancelAnimationFrame(pickerFrame); pickerFrame = 0; }
   }
   function currentContext() {
@@ -6954,14 +7417,105 @@
       if (suppress) { suppress = false; event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
   }
-  function currentDiff(ctx, row) {
-    const itemDetails = app.Overview?.itemDetails?.() || null;
-    const key = `${ctx.scope}|${last}|${row.id}|${row.revision}|${itemDetails ? 1 : 0}`;
-    if (key !== cachedDiffKey || !cachedDiff) {
-      cachedDiff = Core.diff(ctx.raw, row.snapshot, { ignoreHarmlessEmpty: true, itemDetails });
+  function planOptions(ctx) {
+    const catalog = app.Overview?.clientData?.() || null;
+    return {
+      itemDetails: catalog?.items || app.Overview?.itemDetails?.() || null,
+      abilityDetails: catalog?.abilities || null,
+      comparatorDetails: catalog?.comparators || null,
+      characterItemMap: ctx.props?.characterItemMap instanceof Map ? ctx.props.characterItemMap : null,
+      characterAbilityMap: ctx.props?.characterAbilityMap instanceof Map ? ctx.props.characterAbilityMap : null,
+      characterSkillMap: ctx.props?.characterSkillMap instanceof Map ? ctx.props.characterSkillMap : null,
+      canUpdateSlot: typeof ctx.props?.updateLoadoutSlotHandler === "function",
+      canUpdateOptions: typeof ctx.props?.updateLoadoutHandler === "function"
+    };
+  }
+  function currentPlan(ctx, row) {
+    const options = planOptions(ctx);
+    const key = `${ctx.scope}|${last}|${row.id}|${row.revision}|${options.itemDetails ? 1 : 0}|${options.canUpdateSlot ? 1 : 0}|${options.canUpdateOptions ? 1 : 0}`;
+    if (key !== cachedDiffKey || !cachedPlan ||
+        cachedItemMap !== options.characterItemMap || cachedAbilityMap !== options.characterAbilityMap) {
+      cachedPlan = Core.planApply(ctx.raw, row.snapshot, options);
       cachedDiffKey = key;
+      cachedItemMap = options.characterItemMap;
+      cachedAbilityMap = options.characterAbilityMap;
     }
-    return cachedDiff;
+    return cachedPlan;
+  }
+  function currentDiff(ctx, row) {
+    return currentPlan(ctx, row).changes;
+  }
+  function describeStep(ctx, step) {
+    if (!step) return "";
+    if (step.kind === "setting") return `${step.label} → ${step.change.to ? "指定强化" : "最高强化"}`;
+    if (step.kind.endsWith("_trigger")) {
+      return `${step.label} → ${step.change.to.length ? `${step.change.to.length} 项条件` : "无附加条件"}`;
+    }
+    return `${step.label} → ${Adapter.describe(ctx, step.change, step.change.to)}`;
+  }
+  function applyNextStep() {
+    if (busy || failure || !mounted || pendingApply) return;
+    let fresh;
+    try { fresh = currentContext(); }
+    catch (error) { message(error.message, true); return; }
+    const row = selected();
+    if (!row) return;
+    cachedDiffKey = "";
+    let plan;
+    try { plan = currentPlan(fresh, row); }
+    catch (error) { message(error.message, true); return; }
+    const step = plan.nextStep;
+    if (!step) {
+      if (plan.blockedSteps.length) {
+        const first = plan.blockedSteps[0];
+        message(`${first.label}：${first.blockedReason}`, true);
+      }
+      render();
+      return;
+    }
+    const fingerprint = Core.stable(fresh.raw);
+    const scope = fresh.scope, rowId = row.id, stepLabel = describeStep(fresh, step);
+    pendingApply = { scope, rowId, stepKey: step.key, label: stepLabel, fingerprint, sentAt: Date.now() };
+    try {
+      if (step.call === "updateLoadout") {
+        if (typeof fresh.props?.updateLoadoutHandler !== "function") throw Error("当前页面暂不支持修改配装选项。");
+        fresh.props.updateLoadoutHandler(step.payload);
+      } else {
+        if (typeof fresh.props?.updateLoadoutSlotHandler !== "function") throw Error("当前页面暂不支持修改配装槽位。");
+        fresh.props.updateLoadoutSlotHandler(step.payload);
+      }
+    } catch (error) {
+      clearPendingApply();
+      message(error.message || "发送更换操作失败，请重试。", true);
+      render();
+      return;
+    }
+    try {
+      const after = Adapter.current();
+      if (after && after.scope === scope) {
+        const afterFingerprint = Core.stable(after.raw);
+        if (afterFingerprint !== fingerprint) {
+          clearPendingApply();
+          context = after;
+          last = afterFingerprint;
+          cachedDiffKey = "";
+          render();
+          return;
+        }
+      }
+    } catch (_) { /* Wait for normal tick. */ }
+    render();
+    applyPollTimer = setInterval(() => {
+      if (!pendingApply || !mounted) { clearPendingApply(); return; }
+      tick();
+    }, 80);
+    applyTimeoutTimer = setTimeout(() => {
+      if (!pendingApply || pendingApply.scope !== scope || pendingApply.stepKey !== step.key) return;
+      const failedLabel = pendingApply.label;
+      clearPendingApply();
+      message(`操作未生效（${failedLabel}），请检查库存或连接后重试。`, true);
+      render();
+    }, 2500);
   }
   function renderGuideNode(guide) {
     const attr = guide.kind === "trigger" ? "data-mwi-trigger-guide" : "data-mwi-picker-guide";
@@ -7079,6 +7633,7 @@
     else mounted.add.focus();
   }
   function stopComparison() {
+    clearPendingApply();
     selectedId = null;
     confirmation = null;
     diffOpen = false;
@@ -7269,6 +7824,14 @@
     stopDirect.append(svgIcon("close"));
     activeHead.append(diffToggle, stopDirect);
 
+    const applyBar = el("div", null, { class: "apply-bar", hidden: "" });
+    const applyButton = button("一键更换", applyNextStep, {
+      class: "compact-btn primary apply-btn",
+      title: "每次点击执行一项计划中的配装修改，连续点击即可逐项完成"
+    });
+    const applyHint = el("p", "", { class: "apply-hint", role: "status", "aria-live": "polite" });
+    applyBar.append(applyButton, applyHint);
+
     const activeActions = el("div", null, { class: "active-actions" });
     const activeLeft = el("div", null, { class: "active-actions-left" });
     const renameDirect = button("改名", () => requestAction("rename", selected()), { class: "compact-btn ghost-btn" });
@@ -7289,9 +7852,9 @@
     activeActions.append(activeLeft, activeRight);
 
     const differences = el("div", null, { id: "scene-differences", class: "diff-panel", hidden: "" });
-    const list = el("ol", null, { "aria-label": "需要手动修改的项目" });
+    const list = el("ol", null, { "aria-label": "需要修改的项目" });
     differences.append(list);
-    activeScene.append(activeHead, activeActions, differences);
+    activeScene.append(activeHead, applyBar, activeActions, differences);
 
     // Inline New Scene Form
     const form = el("form", null, { class: "editor", hidden: "" });
@@ -7688,6 +8251,7 @@
       choices, add, menu, menuContextGroup, menuTargetLabel, menuImportSolo,
       form, name, save, cancelNew, overwriteNote, resetBackupOverwrite,
       activeScene, diffToggle, activeDot, activeName, activeSep, summary, diffCaret, stopDirect,
+      applyBar, applyButton, applyHint,
       activeActions, renameDirect, removeDirect, cancelRemove, update, cancelUpdate,
       renameButton, remove, stop, undoButton, manage,
       importSoloButton, importForm, importName, importText, importChoice, changeImportMatch, chooseSoloFile, cancelImport, saveImport,
@@ -7779,6 +8343,7 @@
       if (!choice) {
         choice = button(entry.name, () => {
           if (selectedId === entry.id) { stopComparison(); return; }
+          clearPendingApply();
           selectedId = entry.id;
           confirmation = null;
           setMenu(false);
@@ -7878,6 +8443,7 @@
 
     if (failure) {
       clearHighlights();
+      ui.applyBar.hidden = true;
       ui.activeName.textContent = row ? row.name : "读取异常";
       ui.activeSep.hidden = false;
       ui.summary.textContent = "无法核对";
@@ -7890,16 +8456,18 @@
     }
     if (!row) {
       clearHighlights();
+      ui.applyBar.hidden = true;
       ui.summary.textContent = "";
       ui.diffToggle.removeAttribute("aria-label");
       setDiffOpen(false);
       return;
     }
 
-    let changes;
-    try { changes = currentDiff(context, row); }
+    let plan;
+    try { plan = currentPlan(context, row); }
     catch (error) {
       clearHighlights();
+      ui.applyBar.hidden = true;
       message(error.message, true);
       ui.activeName.textContent = row.name;
       ui.summary.textContent = "无法核对";
@@ -7910,6 +8478,8 @@
       return;
     }
 
+    const changes = plan.changes;
+    const blockedByChange = new Map(plan.blockedSteps.map(step => [step.change, step.blockedReason]));
     const missing = changes.filter(change => !Adapter.target(context, change)).length;
     ui.activeName.textContent = row.name;
     ui.activeSep.hidden = false;
@@ -7920,9 +8490,37 @@
     ui.diffCaret.hidden = !changes.length;
     ui.diffToggle.disabled = !changes.length;
 
+    const showApplyBar = changes.length > 0 && (plan.actionableCount > 0 || plan.blockedSteps.length > 0);
+    ui.applyBar.hidden = !showApplyBar;
+    if (showApplyBar) {
+      const inFlight = Boolean(pendingApply && pendingApply.scope === context.scope && pendingApply.rowId === row.id);
+      ui.applyButton.classList.toggle("is-pending", inFlight);
+      ui.applyButton.setAttribute("aria-busy", String(inFlight));
+      if (inFlight) {
+        ui.applyButton.disabled = busy;
+        ui.applyButton.textContent = `处理中…（余 ${plan.actionableCount} 步）`;
+        ui.applyHint.textContent = `正在应用：${pendingApply.label}`;
+        ui.applyHint.classList.remove("is-warn");
+      } else if (plan.nextStep) {
+        ui.applyButton.disabled = busy;
+        ui.applyButton.textContent = `一键更换（余 ${plan.actionableCount} 步）`;
+        const extraBlocked = plan.blockedSteps.length ? ` · 另有 ${plan.blockedSteps.length} 项受限` : "";
+        ui.applyHint.textContent = `下一步：${describeStep(context, plan.nextStep)}${extraBlocked}`;
+        ui.applyHint.classList.remove("is-warn");
+      } else {
+        ui.applyButton.disabled = true;
+        ui.applyButton.textContent = `余 ${plan.blockedSteps.length} 项需手动处理`;
+        const first = plan.blockedSteps[0];
+        ui.applyHint.textContent = first ? `${first.label}：${first.blockedReason}` : "";
+        ui.applyHint.classList.add("is-warn");
+      }
+    }
+
     for (const change of changes) {
       const li = el("li", null, { tabindex: "-1" }), title = el("div", null, { class: "change-title" });
       title.append(el("strong", change.label));
+      const blockedReason = blockedByChange.get(change);
+      if (blockedReason) title.append(el("span", blockedReason, { class: "blocked-tag" }));
       const destination = Adapter.target(context, change);
       if (destination) title.append(button("定位", () => {
         destination.scrollIntoView({ block: "center", behavior: "instant" });
@@ -7972,7 +8570,12 @@
       }
       const fingerprint = Core.stable(ctx.raw);
       context = ctx;
-      if (last !== fingerprint || recovered || highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
+      if (pendingApply && (pendingApply.scope !== ctx.scope || pendingApply.fingerprint !== fingerprint)) {
+        clearPendingApply();
+      }
+      if (last !== fingerprint || recovered ||
+          (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap)) ||
+          highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
           [...markers.values()].some(marker => !marker.host.isConnected) || unresolved.some(change => Adapter.target(ctx, change))) {
         last = fingerprint;
