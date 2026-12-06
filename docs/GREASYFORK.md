@@ -47,6 +47,6 @@
 
 使用 Tampermonkey 等用户脚本管理器安装，更新后刷新游戏。正式版和开发加载器只启用一种。当前版本用于游戏网页，旧模拟器存档不会被读取或清理。
 
-正式版默认开启安装与活跃统计，可在原生配装详情的「统计」中查看说明并关闭。仅发送插件标识、版本及随机安装标识的 SHA-256 摘要，不上传账号、角色、配装或游戏操作数据；统计服务仍可见来源 IP。开发加载器不参与统计。
+已移除安装与活跃统计。更新脚本并刷新游戏后生效。
 
 遇到问题可通过 [GitHub 反馈](https://github.com/LaYuDr/mwi-combat-loadout-archive/issues)，也可查看 [完整使用说明](https://github.com/LaYuDr/mwi-combat-loadout-archive#readme)。

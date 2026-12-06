@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.29
+
+- 移除安装与活跃统计、统计设置及相关网络权限。
+
 ## 0.2.27
 
 - 完善自动切换的客户端兼容：主站检测超时期间保留剪贴板导入标记，备用入口仍可直接粘贴角色资料。
@@ -14,6 +18,12 @@
 - 从游戏粉色入口打开规划助手时带入角色数据，并统计入口到站次数。
 
 All notable changes to this project are documented in this file.
+
+## [0.2.29] - 2026-12-06
+
+### Changed
+
+- Released the current verified source changes and regenerated userscript bundles.
 
 ## [0.2.28] - 2026-12-06
 

@@ -1,7 +1,6 @@
 "use strict";
 const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm"), crypto = require("node:crypto");
 const project = path.resolve(__dirname, "..");
-const usageBuild = require("./usage-build.js");
 const { version } = require(path.join(project, "package.json"));
 const config = require(path.join(project, "release.config.json"));
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid version");
@@ -24,7 +23,7 @@ const header = `// ==UserScript==
 // @match        https://www.milkywayidlecn.com/game*
 // @match        https://milkywayidlecn.com/game*
 // @run-at       document-start
-${usageBuild.metadata}// @grant        GM_addElement
+// @grant        GM_addElement
 // @grant        unsafeWindow
 // @sandbox      raw
 // @noframes
@@ -38,11 +37,9 @@ const body = ["scene_core.js", "game_adapter.js", "scene_store.js", "labyrinth_b
   return `// ---- ${name} ----\n${source}`;
 }).join("\n");
 const runtime = "// MWI_COMBAT_LOADOUT_ARCHIVE_RUNTIME\n" + body;
-const usage = usageBuild.buildUsage(project, "source/runtime/usage-client.js", "mwi_loadout", "配装助手", version);
-const output = header + usage + runtime;
+const output = header + runtime;
 new vm.Script(output);
 const loaderHeader = header
-  .replace(usageBuild.metadata, "")
   .replace(/^\/\/ @(?:updateURL|downloadURL).*\n/gm, "")
   .replace("// @name         配装助手", "// @name         A配装助手 开发加载器")
   .replace("/loadout-archive\n", "/loadout-archive/dev\n")

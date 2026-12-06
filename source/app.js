@@ -192,7 +192,6 @@
     mounted.form.hidden = true;
     closeImportForm();
     mounted.simulatorExportForm.hidden = true;
-    if (mounted.usageBox) mounted.usageBox.hidden = true;
     if (mode !== "menu") setMenu(false);
     render();
     if (action === "snapshot") mounted.update.focus();
@@ -489,7 +488,6 @@
     confirmation = null;
     setMenu(false);
     closeImportForm();
-    if (mounted.usageBox) mounted.usageBox.hidden = true;
     mounted.form.hidden = false;
     render();
     mounted.name.focus();
@@ -501,7 +499,6 @@
     confirmation = null;
     setMenu(false);
     mounted.form.hidden = true;
-    if (mounted.usageBox) mounted.usageBox.hidden = true;
     mounted.importForm.hidden = false;
     if (wasHidden) mounted.openImportSession?.();
     render();
@@ -514,7 +511,6 @@
     confirmation = null;
     mounted.form.hidden = true;
     closeImportForm();
-    if (mounted.usageBox) mounted.usageBox.hidden = true;
     render();
     if (updating && !mounted.update.hidden) mounted.update.focus();
     else if (removingDirect && !mounted.removeDirect.hidden) mounted.removeDirect.focus();
@@ -594,7 +590,6 @@
       setMenu(false); confirmation = null;
       form.hidden = true;
       closeImportForm();
-      if (usageBox) usageBox.hidden = true;
       simulatorSourceChips.replaceChildren();
       const sources = [{ id: "current", name: `当前 · ${fresh.raw.name}` },
         ...activeRows().map(row => ({ id: row.id, name: row.name }))];
@@ -662,24 +657,6 @@
     }));
     menuLoadoutRow.append(virtualButton, menuImportSolo, simulatorExportButton, exportButton, importButton);
 
-    let usageBox = null, usageToggle = null;
-    if (root.__layuUsage_mwi_loadout) {
-      usageToggle = button("统计设置", () => {
-        setMenu(false);
-        usageBox.hidden = !usageBox.hidden;
-      });
-      menuLoadoutRow.append(usageToggle);
-      usageBox = el("div", null, { class: "editor usage-box", hidden: "" });
-      const usageHead = el("div", null, { class: "editor-head" });
-      const closeUsage = button(null, () => { usageBox.hidden = true; manage.focus(); }, {
-        class: "icon-btn", "aria-label": "关闭统计设置", title: "关闭"
-      });
-      closeUsage.append(svgIcon("close"));
-      usageHead.append(el("span", "安装与活跃统计", { class: "editor-title" }), closeUsage);
-      usageBox.append(usageHead, el("slot", null, { name: "usage-settings" }));
-      // Keep the shared client's settings host in light DOM so its observer can find it.
-      host.append(el("div", null, { slot: "usage-settings", "data-layu-usage-settings": "mwi_loadout", lang: "zh-CN" }));
-    }
     menu.append(menuContextGroup, menuLoadoutRow, backupNote, file);
 
     const paneScenes = el("div", null, { class: "pane" });
@@ -1099,7 +1076,6 @@
     notice.append(status, undoButton, retry);
 
     paneScenes.append(choices, form, importForm, simulatorExportForm, confirm, activeScene);
-    if (usageBox) paneScenes.append(usageBox);
 
     section.append(header, menu, paneScenes, notice);
     shadow.append(section);
@@ -1114,7 +1090,7 @@
         manage.focus();
         return;
       }
-      const hasSubPanel = Boolean(confirmation || !form.hidden || !importForm.hidden || !simulatorExportForm.hidden || (usageBox && !usageBox.hidden));
+      const hasSubPanel = Boolean(confirmation || !form.hidden || !importForm.hidden || !simulatorExportForm.hidden);
       if (hasSubPanel) {
         event.stopPropagation();
         closeEditor();
@@ -1146,7 +1122,7 @@
       openImportSession, closeImportSession,
       simulatorExportButton, simulatorExportForm, simulatorSource, simulatorTarget, simulatorCancel, simulatorCopy, simulatorDownload,
       confirm, confirmText, rename, commit, cancel,
-      notice, status, retry, differences, list, exportButton, importButton, usageBox
+      notice, status, retry, differences, list, exportButton, importButton
     };
     context = ctx;
     rows = [];
