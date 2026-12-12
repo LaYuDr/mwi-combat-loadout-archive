@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.30
+
+- 同步新版规划助手读取器，保持游戏原生配装显示顺序（ordinal / DOM 兜底）。
+
 ## 0.2.29
 
 - 移除安装与活跃统计、统计设置及相关网络权限。
@@ -18,6 +22,12 @@
 - 从游戏粉色入口打开规划助手时带入角色数据，并统计入口到站次数。
 
 All notable changes to this project are documented in this file.
+
+## [0.2.30] - 2026-12-12
+
+### Changed
+
+- Released the current verified source changes and regenerated userscript bundles.
 
 ## [0.2.29] - 2026-12-06
 
