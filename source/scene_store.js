@@ -15,10 +15,14 @@
   function open() {
     if (opening) return opening;
     opening = new Promise((resolve, reject) => {
-      const request = indexedDB.open("mwi-layu-loadout-scenes", 1);
+      const request = indexedDB.open("mwi-layu-loadout-scenes", 2);
       request.onupgradeneeded = () => {
-        const store = request.result.createObjectStore("scenes", { keyPath: "id" });
-        store.createIndex("scope", "scope", { unique: false });
+        const db = request.result;
+        const store = db.objectStoreNames.contains("scenes")
+          ? request.transaction.objectStore("scenes")
+          : db.createObjectStore("scenes", { keyPath: "id" });
+        if (!store.indexNames.contains("scope")) store.createIndex("scope", "scope", { unique: false });
+        if (!store.indexNames.contains("owner")) store.createIndex("owner", "owner", { unique: false });
       };
       request.onsuccess = () => {
         const db = request.result;
@@ -30,6 +34,8 @@
     });
     return opening;
   }
+  const getAllByOwner = (store, owner) =>
+    store.indexNames?.contains?.("owner") ? store.index("owner").getAll(owner) : store.getAll();
   async function transaction(scope, mode, work) {
     const db = await open();
     return new Promise((resolve, reject) => {
@@ -109,12 +115,22 @@
   async function importBackup(ctx, text, expected = []) {
     const incoming = parseBackup(text, ctx);
     return transaction(ctx.scope, "readwrite", (rows, store) => {
-      const active = rows.filter(row => !row.removedAt), added = [], updated = [], conflicts = [], names = new Set();
+      const byName = new Map();
+      for (const row of rows) {
+        if (row.removedAt) continue;
+        let list = byName.get(row.name);
+        if (!list) { list = []; byName.set(row.name, list); }
+        list.push(row);
+      }
+      const added = [], updated = [], conflicts = [], names = new Set();
       for (const row of incoming) {
         if (names.has(row.name)) throw Error("备份中有重复名称，请先区分名称再导入。");
         names.add(row.name);
-        if (active.some(old => old.name === row.name && Core().stable(old.snapshot) === Core().stable(row.snapshot))) continue;
-        const matches = active.filter(old => old.name === row.name);
+        const matches = byName.get(row.name) || [];
+        if (matches.length) {
+          const rowStable = Core().stable(row.snapshot);
+          if (matches.some(old => Core().stable(old.snapshot) === rowStable)) continue;
+        }
         if (matches.length > 1) throw Error("本地有多个同名子方案，请先改名再导入。");
         if (matches.length) {
           conflicts.push(matches[0]);
@@ -135,7 +151,7 @@
     const db = await open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("scenes", "readonly"), store = tx.objectStore("scenes");
-      const request = store.getAll();
+      const request = getAllByOwner(store, owner);
       const result = new Map();
       request.onsuccess = () => {
         for (const row of request.result) {
@@ -152,7 +168,7 @@
     const db = await open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("scenes", "readonly"), store = tx.objectStore("scenes");
-      const request = store.getAll();
+      const request = getAllByOwner(store, owner);
       const result = new Map();
       request.onsuccess = () => {
         for (const row of request.result) {
@@ -196,7 +212,7 @@
     const db = await open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("scenes", "readwrite"), store = tx.objectStore("scenes");
-      const request = store.getAll();
+      const request = getAllByOwner(store, owner);
       let summary, error;
       request.onsuccess = () => {
         try {

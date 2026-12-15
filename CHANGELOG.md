@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.31] - 2026-12-16
+
+### Changed
+
+- 性能与稳定性优化：后台标签页暂停动作记忆轮询，IndexedDB 升级至 v2 并建立 owner 索引加速子方案统计，总览计数跟踪改为单例并合并突发更新，原生列表与总览网格切换按钮分离，优化 DOM 监听、样式及规划助手入口与数据读取。
+
 ## [0.2.30] - 2026-12-12
 
 ### Changed

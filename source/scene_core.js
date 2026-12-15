@@ -10,7 +10,20 @@
     cooking_tool: "烹饪工具", brewing_tool: "冲泡工具", alchemy_tool: "炼金工具", enhancing_tool: "强化工具"
   };
   const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-  const hrid = (value, kind) => typeof value === "string" && new RegExp(`^/${kind}/[a-z0-9_]+$`).test(value);
+  const HRID_RE = Object.freeze({
+    action_types: /^\/action_types\/[a-z0-9_]+$/,
+    item_locations: /^\/item_locations\/[a-z0-9_]+$/,
+    abilities: /^\/abilities\/[a-z0-9_]+$/,
+    items: /^\/items\/[a-z0-9_]+$/,
+    combat_trigger_dependencies: /^\/combat_trigger_dependencies\/[a-z0-9_]+$/,
+    combat_trigger_conditions: /^\/combat_trigger_conditions\/[a-z0-9_]+$/,
+    combat_trigger_comparators: /^\/combat_trigger_comparators\/[a-z0-9_]+$/
+  });
+  const hrid = (value, kind) => {
+    if (typeof value !== "string") return false;
+    const re = HRID_RE[kind] || new RegExp(`^/${kind}/[a-z0-9_]+$`);
+    return re.test(value);
+  };
   function copy(value) {
     let nodes = 0;
     function check(v, depth) {
@@ -121,10 +134,7 @@
     }
     return "";
   }
-  function parseImport(text) {
-    if (typeof text !== "string" || text.length > 5000000) throw Error("配装内容超过 5 MB，未导入。");
-    let data;
-    try { data = JSON.parse(text); } catch (_) { throw Error("配装内容不是有效 JSON，请重新粘贴或选择文件。"); }
+  function parseImportData(data) {
     const modern = (players, prefix = "", title = "", fallbackNames = []) => {
       if (!Array.isArray(players) || !players.length || players.length > 5 || players.some(player => !object(player)))
         throw Error("角色列表需要包含 1–5 个有效角色。");
@@ -198,8 +208,15 @@
       throw Error("无法识别配装格式，请选择单人配装或编号角色配装文件。");
     return keys.sort().map(key => legacy(data[key], key));
   }
-  function importChoices(text) {
-    return parseImport(text).map(({ key, label, player, suggestedName = "" }) => ({ key, label,
+  function parseImport(text) {
+    if (typeof text !== "string" || text.length > 5000000) throw Error("配装内容超过 5 MB，未导入。");
+    let data;
+    try { data = JSON.parse(text); } catch (_) { throw Error("配装内容不是有效 JSON，请重新粘贴或选择文件。"); }
+    return parseImportData(data);
+  }
+  function importChoices(input) {
+    const choices = typeof input === "string" ? parseImport(input) : parseImportData(input);
+    return choices.map(({ key, label, player, suggestedName = "" }) => ({ key, label,
       nickname: typeof player.name === "string" ? player.name : "", suggestedName }));
   }
   function matchImportNickname(choices, nickname) {
@@ -209,8 +226,8 @@
     const matches = choices.filter(choice => normalize(choice.nickname) === name);
     return matches.length === 1 ? matches[0].key : null;
   }
-  function importSolo(text, current, characterId, choice) {
-    const choices = parseImport(text);
+  function importSolo(input, current, characterId, choice) {
+    const choices = typeof input === "string" ? parseImport(input) : parseImportData(input);
     const selected = choice ? choices.find(entry => entry.key === choice) : choices.length === 1 ? choices[0] : null;
     if (!selected) throw Error("请选择要导入的角色。");
     const raw = validate(current), player = selected.player;
@@ -376,7 +393,7 @@
     return !NO_VALUE_COMPARATORS.has(comparatorHrid);
   }
   function normalizeTriggerEntry(trigger, comparatorDetails) {
-    const out = copy(trigger);
+    const out = { ...trigger };
     if (!comparatorAllowsValue(out.comparatorHrid, comparatorDetails)) out.value = 0;
     else out.value = Number(out.value) || 0;
     return out;
@@ -397,8 +414,8 @@
     if (!Number.isFinite(intel)) return true;
     return intel >= (ABILITY_SLOT_LEVELS[slot] || 1);
   }
-  function diff(current, target, options = null) {
-    const a = validate(current), b = validateSnapshot(target).raw, changes = [];
+  function diffValidated(a, b, options = null, preindexedOwned = undefined) {
+    const changes = [];
     if (a.id !== b.id || (a.actionTypeHrid || "") !== (b.actionTypeHrid || ""))
       throw Error("子方案与当前父配装不匹配，请重新选择。");
     const combat = b.actionTypeHrid === "/action_types/combat";
@@ -407,7 +424,7 @@
     const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
     const comparatorDetails = object(options?.comparatorDetails) ? options.comparatorDetails : null;
     const characterSkillMap = options?.characterSkillMap instanceof Map ? options.characterSkillMap : null;
-    const owned = ignoreEmpty ? indexOwnedItems(options?.characterItemMap) : null;
+    const owned = ignoreEmpty ? (preindexedOwned !== undefined ? preindexedOwned : indexOwnedItems(options?.characterItemMap)) : null;
     const actionSkill = typeof b.actionTypeHrid === "string" && b.actionTypeHrid.startsWith("/action_types/")
       ? b.actionTypeHrid.slice("/action_types/".length) : "";
     const isSingleLife = LIFE_SKILLS.has(actionSkill);
@@ -619,6 +636,9 @@
     }
     return changes;
   }
+  function diff(current, target, options = null) {
+    return diffValidated(validate(current), validateSnapshot(target).raw, options);
+  }
 
   function sanitizeTriggers(triggers) {
     return (Array.isArray(triggers) ? triggers : []).map(t => ({
@@ -639,13 +659,13 @@
     const canUpdateSlot = options?.canUpdateSlot !== false;
     const canUpdateOptions = options?.canUpdateOptions !== false;
     const owned = indexOwnedItems(characterItemMap);
-    const changes = diff(a, target, {
+    const changes = diffValidated(a, b, {
       ignoreHarmlessEmpty: true,
       itemDetails,
       comparatorDetails,
       characterItemMap,
       characterSkillMap
-    });
+    }, owned);
     const ae = equipment(a);
     const curCaps = itemDetails ? pouchCaps(ae.pouch, itemDetails) : { food: 3, drink: 3 };
     const currentIsTwoHand = Boolean(
@@ -869,6 +889,6 @@
     const blockedSteps = steps.filter(step => step.status === "blocked");
     return { changes, steps, nextStep, actionableCount, blockedSteps };
   }
-  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, planApply, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
+  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, parseImportData, importChoices, matchImportNickname, importSolo, exportSimulator, diff, planApply, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
   if (typeof module !== "undefined" && module.exports) module.exports = app.Core;
 })(globalThis);

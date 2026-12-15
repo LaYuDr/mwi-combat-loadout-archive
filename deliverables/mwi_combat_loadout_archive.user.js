@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.30
+// @version      0.2.31
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -33,7 +33,20 @@
     cooking_tool: "烹饪工具", brewing_tool: "冲泡工具", alchemy_tool: "炼金工具", enhancing_tool: "强化工具"
   };
   const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-  const hrid = (value, kind) => typeof value === "string" && new RegExp(`^/${kind}/[a-z0-9_]+$`).test(value);
+  const HRID_RE = Object.freeze({
+    action_types: /^\/action_types\/[a-z0-9_]+$/,
+    item_locations: /^\/item_locations\/[a-z0-9_]+$/,
+    abilities: /^\/abilities\/[a-z0-9_]+$/,
+    items: /^\/items\/[a-z0-9_]+$/,
+    combat_trigger_dependencies: /^\/combat_trigger_dependencies\/[a-z0-9_]+$/,
+    combat_trigger_conditions: /^\/combat_trigger_conditions\/[a-z0-9_]+$/,
+    combat_trigger_comparators: /^\/combat_trigger_comparators\/[a-z0-9_]+$/
+  });
+  const hrid = (value, kind) => {
+    if (typeof value !== "string") return false;
+    const re = HRID_RE[kind] || new RegExp(`^/${kind}/[a-z0-9_]+$`);
+    return re.test(value);
+  };
   function copy(value) {
     let nodes = 0;
     function check(v, depth) {
@@ -144,10 +157,7 @@
     }
     return "";
   }
-  function parseImport(text) {
-    if (typeof text !== "string" || text.length > 5000000) throw Error("配装内容超过 5 MB，未导入。");
-    let data;
-    try { data = JSON.parse(text); } catch (_) { throw Error("配装内容不是有效 JSON，请重新粘贴或选择文件。"); }
+  function parseImportData(data) {
     const modern = (players, prefix = "", title = "", fallbackNames = []) => {
       if (!Array.isArray(players) || !players.length || players.length > 5 || players.some(player => !object(player)))
         throw Error("角色列表需要包含 1–5 个有效角色。");
@@ -221,8 +231,15 @@
       throw Error("无法识别配装格式，请选择单人配装或编号角色配装文件。");
     return keys.sort().map(key => legacy(data[key], key));
   }
-  function importChoices(text) {
-    return parseImport(text).map(({ key, label, player, suggestedName = "" }) => ({ key, label,
+  function parseImport(text) {
+    if (typeof text !== "string" || text.length > 5000000) throw Error("配装内容超过 5 MB，未导入。");
+    let data;
+    try { data = JSON.parse(text); } catch (_) { throw Error("配装内容不是有效 JSON，请重新粘贴或选择文件。"); }
+    return parseImportData(data);
+  }
+  function importChoices(input) {
+    const choices = typeof input === "string" ? parseImport(input) : parseImportData(input);
+    return choices.map(({ key, label, player, suggestedName = "" }) => ({ key, label,
       nickname: typeof player.name === "string" ? player.name : "", suggestedName }));
   }
   function matchImportNickname(choices, nickname) {
@@ -232,8 +249,8 @@
     const matches = choices.filter(choice => normalize(choice.nickname) === name);
     return matches.length === 1 ? matches[0].key : null;
   }
-  function importSolo(text, current, characterId, choice) {
-    const choices = parseImport(text);
+  function importSolo(input, current, characterId, choice) {
+    const choices = typeof input === "string" ? parseImport(input) : parseImportData(input);
     const selected = choice ? choices.find(entry => entry.key === choice) : choices.length === 1 ? choices[0] : null;
     if (!selected) throw Error("请选择要导入的角色。");
     const raw = validate(current), player = selected.player;
@@ -399,7 +416,7 @@
     return !NO_VALUE_COMPARATORS.has(comparatorHrid);
   }
   function normalizeTriggerEntry(trigger, comparatorDetails) {
-    const out = copy(trigger);
+    const out = { ...trigger };
     if (!comparatorAllowsValue(out.comparatorHrid, comparatorDetails)) out.value = 0;
     else out.value = Number(out.value) || 0;
     return out;
@@ -420,8 +437,8 @@
     if (!Number.isFinite(intel)) return true;
     return intel >= (ABILITY_SLOT_LEVELS[slot] || 1);
   }
-  function diff(current, target, options = null) {
-    const a = validate(current), b = validateSnapshot(target).raw, changes = [];
+  function diffValidated(a, b, options = null, preindexedOwned = undefined) {
+    const changes = [];
     if (a.id !== b.id || (a.actionTypeHrid || "") !== (b.actionTypeHrid || ""))
       throw Error("子方案与当前父配装不匹配，请重新选择。");
     const combat = b.actionTypeHrid === "/action_types/combat";
@@ -430,7 +447,7 @@
     const itemDetails = object(options?.itemDetails) ? options.itemDetails : null;
     const comparatorDetails = object(options?.comparatorDetails) ? options.comparatorDetails : null;
     const characterSkillMap = options?.characterSkillMap instanceof Map ? options.characterSkillMap : null;
-    const owned = ignoreEmpty ? indexOwnedItems(options?.characterItemMap) : null;
+    const owned = ignoreEmpty ? (preindexedOwned !== undefined ? preindexedOwned : indexOwnedItems(options?.characterItemMap)) : null;
     const actionSkill = typeof b.actionTypeHrid === "string" && b.actionTypeHrid.startsWith("/action_types/")
       ? b.actionTypeHrid.slice("/action_types/".length) : "";
     const isSingleLife = LIFE_SKILLS.has(actionSkill);
@@ -642,6 +659,9 @@
     }
     return changes;
   }
+  function diff(current, target, options = null) {
+    return diffValidated(validate(current), validateSnapshot(target).raw, options);
+  }
 
   function sanitizeTriggers(triggers) {
     return (Array.isArray(triggers) ? triggers : []).map(t => ({
@@ -662,13 +682,13 @@
     const canUpdateSlot = options?.canUpdateSlot !== false;
     const canUpdateOptions = options?.canUpdateOptions !== false;
     const owned = indexOwnedItems(characterItemMap);
-    const changes = diff(a, target, {
+    const changes = diffValidated(a, b, {
       ignoreHarmlessEmpty: true,
       itemDetails,
       comparatorDetails,
       characterItemMap,
       characterSkillMap
-    });
+    }, owned);
     const ae = equipment(a);
     const curCaps = itemDetails ? pouchCaps(ae.pouch, itemDetails) : { food: 3, drink: 3 };
     const currentIsTwoHand = Boolean(
@@ -892,7 +912,7 @@
     const blockedSteps = steps.filter(step => step.status === "blocked");
     return { changes, steps, nextStep, actionableCount, blockedSteps };
   }
-  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, importChoices, matchImportNickname, importSolo, exportSimulator, diff, planApply, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
+  app.Core = Object.freeze({ copy, stable, item, validate, name, snapshot, validateSnapshot, parseImportData, importChoices, matchImportNickname, importSolo, exportSimulator, diff, planApply, isLabyrinthLoadout, inheritsLabyrinthCape, preserveLabyrinthSlots, EQUIPMENT });
   if (typeof module !== "undefined" && module.exports) module.exports = app.Core;
 })(globalThis);
 
@@ -975,10 +995,11 @@
     const props = controller.props, id = controller.state.selectedCharacterLoadoutId;
     const characterId = props.characterInfo?.characterID;
     if (!Number.isSafeInteger(characterId) || characterId <= 0) throw Error("无法确认当前角色，已停止保存。");
-    const raw = app.Core.validate(props.characterLoadoutDict[id]);
+    const rawRef = props.characterLoadoutDict[id];
+    const raw = app.Core.validate(rawRef);
     if (raw.id !== id) throw Error("原生配装选择尚未同步，请稍后重试。");
     const owner = `${location.origin}|${characterId}`, scope = `${owner}|${raw.id}`;
-    return { raw, owner, scope, panel, details, setup, props };
+    return { raw, rawRef, controller, characterId, owner, scope, panel, details, setup, props };
   }
   function translate(ctx, group, hrid) {
     if (!hrid) return "空槽";
@@ -1110,7 +1131,7 @@
   function inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, filters, guides) {
     const menus = [...document.querySelectorAll('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]')].filter(visible);
     if (!menus.length) return;
-    const listboxes = [...document.querySelectorAll('ul[role="listbox"]')].filter(visible);
+    let listboxes = null;
     for (const editMenu of menus) {
       const path = pickerPath(scopeFiber, editMenu);
       if (!path) continue;
@@ -1235,34 +1256,37 @@
         const saveBtn = [...editMenu.children].find(node => node.tagName === "BUTTON" && !node.disabled);
         if (saveBtn) targets.push(saveBtn);
       }
-      for (const listbox of listboxes) {
-        let rowIdx = -1, field = null;
-        if (openSelectTarget.row >= 0 && openSelectTarget.field &&
-            openSelectTarget.controls?.split(/\s+/).some(id => id && (listbox.id === id || document.getElementById(id)?.contains(listbox)))) {
-          rowIdx = openSelectTarget.row;
-          field = openSelectTarget.field;
-        } else {
-          const lbPath = pickerPath(editMenuFiber, listbox);
-          if (lbPath) {
-            const lbAncestors = new Set(lbPath.map(f => f.stateNode));
-            for (let i = 0; i < rowEls.length && rowIdx < 0; i++) {
-              const inputsWrap = rowEls[i]?.querySelector('[class*="CombatTriggersSetting_inputs__"]');
-              const controls = inputsWrap ? [...inputsWrap.children] : [];
-              for (let cIdx = 0; cIdx < 3; cIdx++) {
-                if (controls[cIdx] && lbAncestors.has(controls[cIdx])) {
-                  rowIdx = i;
-                  field = triggerFieldOrder[cIdx];
-                  break;
+      if (openSelectTarget.row >= 0) {
+        if (!listboxes) listboxes = [...document.querySelectorAll('ul[role="listbox"]')].filter(visible);
+        for (const listbox of listboxes) {
+          let rowIdx = -1, field = null;
+          if (openSelectTarget.field &&
+              openSelectTarget.controls?.split(/\s+/).some(id => id && (listbox.id === id || document.getElementById(id)?.contains(listbox)))) {
+            rowIdx = openSelectTarget.row;
+            field = openSelectTarget.field;
+          } else {
+            const lbPath = pickerPath(editMenuFiber, listbox);
+            if (lbPath) {
+              const lbAncestors = new Set(lbPath.map(f => f.stateNode));
+              for (let i = 0; i < rowEls.length && rowIdx < 0; i++) {
+                const inputsWrap = rowEls[i]?.querySelector('[class*="CombatTriggersSetting_inputs__"]');
+                const controls = inputsWrap ? [...inputsWrap.children] : [];
+                for (let cIdx = 0; cIdx < 3; cIdx++) {
+                  if (controls[cIdx] && lbAncestors.has(controls[cIdx])) {
+                    rowIdx = i;
+                    field = triggerFieldOrder[cIdx];
+                    break;
+                  }
                 }
               }
             }
           }
-        }
-        if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field] &&
-            effectiveTriggers[rowIdx]?.[field] !== targetTriggers[rowIdx][field]) {
-          const tgtVal = targetTriggers[rowIdx][field];
-          const option = findOptionByValue(listbox, tgtVal);
-          filters.set(listbox, option ? [option] : []);
+          if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field] &&
+              effectiveTriggers[rowIdx]?.[field] !== targetTriggers[rowIdx][field]) {
+            const tgtVal = targetTriggers[rowIdx][field];
+            const option = findOptionByValue(listbox, tgtVal);
+            filters.set(listbox, option ? [option] : []);
+          }
         }
       }
       guides.push({
@@ -1350,20 +1374,22 @@
         // large pickers (100+ items) never starve early options, and retain each
         // choice's exclusive component wrappers strictly below listFiber.
         const choiceSet = new Set(list.children), hosts = new Map(), wrapperUse = new Map();
-        const queue = listFiber?.child ? [{ fiber: listFiber.child, wrappers: [] }] : [], visited = new Set();
+        const queue = listFiber?.child ? [{ fiber: listFiber.child, wrappers: null }] : [], visited = new Set();
         for (let count = 0; queue.length && count < 30000; count++) {
           const { fiber, wrappers } = queue.pop(); if (!fiber || visited.has(fiber)) continue; visited.add(fiber);
           if (fiber.sibling) queue.push({ fiber: fiber.sibling, wrappers });
           if (fiber.stateNode?.nodeType === 1) {
             if (choiceSet.has(fiber.stateNode)) {
               hosts.set(fiber.stateNode, { fiber, wrappers });
-              for (const wrapper of wrappers) wrapperUse.set(wrapper, (wrapperUse.get(wrapper) || 0) + 1);
+              for (let node = wrappers; node; node = node.prev) {
+                wrapperUse.set(node.fiber, (wrapperUse.get(node.fiber) || 0) + 1);
+              }
               continue;
             }
             if (fiber.stateNode.namespaceURI === "http://www.w3.org/2000/svg") continue;
           }
           if (fiber.child) {
-            const nextWrappers = fiber.stateNode?.nodeType === 1 ? wrappers : [...wrappers, fiber];
+            const nextWrappers = fiber.stateNode?.nodeType === 1 ? wrappers : { fiber, prev: wrappers };
             queue.push({ fiber: fiber.child, wrappers: nextWrappers });
           }
         }
@@ -1373,7 +1399,8 @@
           const entry = hosts.get(choice);
           let match = false;
           if (entry) {
-            for (const wrapper of entry.wrappers) {
+            for (let node = entry.wrappers; node; node = node.prev) {
+              const wrapper = node.fiber;
               if (multi && (wrapperUse.get(wrapper) || 0) > 1) continue;
               if (matchesChoice(wrapper.memoizedProps || wrapper.stateNode?.props, ability, change, itemTarget)) {
                 match = true; break;
@@ -1443,17 +1470,21 @@
     }
     return contexts;
   }
-  function characterContext() {
-    let character;
+  function findGamePageState() {
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
     for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
       const state = fiber.stateNode?.state;
-      if (state?.characterItemMap && state.character) {
-        if (state.isLoading || state.isFullDisconnected) return null;
-        character = state.character.id;
-        break;
-      }
+      if (state?.characterItemMap && state.character) return state;
+    }
+    return null;
+  }
+  function characterContext() {
+    let character;
+    const state = findGamePageState();
+    if (state) {
+      if (state.isLoading || state.isFullDisconnected) return null;
+      character = state.character.id;
     }
     if (!character) {
       const panel = visibleLoadoutPanel();
@@ -1464,16 +1495,9 @@
   }
   function gamePageState(expected) {
     if (!Number.isSafeInteger(expected) || expected <= 0) return null;
-    const host = document.querySelector('[class*="GamePage_gamePage"]');
-    let fiber = host && hostFiber(host);
-    for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
-      const state = fiber.stateNode?.state;
-      if (state?.characterItemMap && state.character) {
-        if (state.isLoading || state.isFullDisconnected || state.character.id !== expected) return null;
-        return state;
-      }
-    }
-    return null;
+    const state = findGamePageState();
+    if (!state || state.isLoading || state.isFullDisconnected || state.character.id !== expected) return null;
+    return state;
   }
   function currentCharacterName(ctx) {
     const state = gamePageState(ctx?.props?.characterInfo?.characterID);
@@ -1516,10 +1540,14 @@
   function open() {
     if (opening) return opening;
     opening = new Promise((resolve, reject) => {
-      const request = indexedDB.open("mwi-layu-loadout-scenes", 1);
+      const request = indexedDB.open("mwi-layu-loadout-scenes", 2);
       request.onupgradeneeded = () => {
-        const store = request.result.createObjectStore("scenes", { keyPath: "id" });
-        store.createIndex("scope", "scope", { unique: false });
+        const db = request.result;
+        const store = db.objectStoreNames.contains("scenes")
+          ? request.transaction.objectStore("scenes")
+          : db.createObjectStore("scenes", { keyPath: "id" });
+        if (!store.indexNames.contains("scope")) store.createIndex("scope", "scope", { unique: false });
+        if (!store.indexNames.contains("owner")) store.createIndex("owner", "owner", { unique: false });
       };
       request.onsuccess = () => {
         const db = request.result;
@@ -1531,6 +1559,8 @@
     });
     return opening;
   }
+  const getAllByOwner = (store, owner) =>
+    store.indexNames?.contains?.("owner") ? store.index("owner").getAll(owner) : store.getAll();
   async function transaction(scope, mode, work) {
     const db = await open();
     return new Promise((resolve, reject) => {
@@ -1610,12 +1640,22 @@
   async function importBackup(ctx, text, expected = []) {
     const incoming = parseBackup(text, ctx);
     return transaction(ctx.scope, "readwrite", (rows, store) => {
-      const active = rows.filter(row => !row.removedAt), added = [], updated = [], conflicts = [], names = new Set();
+      const byName = new Map();
+      for (const row of rows) {
+        if (row.removedAt) continue;
+        let list = byName.get(row.name);
+        if (!list) { list = []; byName.set(row.name, list); }
+        list.push(row);
+      }
+      const added = [], updated = [], conflicts = [], names = new Set();
       for (const row of incoming) {
         if (names.has(row.name)) throw Error("备份中有重复名称，请先区分名称再导入。");
         names.add(row.name);
-        if (active.some(old => old.name === row.name && Core().stable(old.snapshot) === Core().stable(row.snapshot))) continue;
-        const matches = active.filter(old => old.name === row.name);
+        const matches = byName.get(row.name) || [];
+        if (matches.length) {
+          const rowStable = Core().stable(row.snapshot);
+          if (matches.some(old => Core().stable(old.snapshot) === rowStable)) continue;
+        }
         if (matches.length > 1) throw Error("本地有多个同名子方案，请先改名再导入。");
         if (matches.length) {
           conflicts.push(matches[0]);
@@ -1636,7 +1676,7 @@
     const db = await open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("scenes", "readonly"), store = tx.objectStore("scenes");
-      const request = store.getAll();
+      const request = getAllByOwner(store, owner);
       const result = new Map();
       request.onsuccess = () => {
         for (const row of request.result) {
@@ -1653,7 +1693,7 @@
     const db = await open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("scenes", "readonly"), store = tx.objectStore("scenes");
-      const request = store.getAll();
+      const request = getAllByOwner(store, owner);
       const result = new Map();
       request.onsuccess = () => {
         for (const row of request.result) {
@@ -1697,7 +1737,7 @@
     const db = await open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction("scenes", "readwrite"), store = tx.objectStore("scenes");
-      const request = store.getAll();
+      const request = getAllByOwner(store, owner);
       let summary, error;
       request.onsuccess = () => {
         try {
@@ -1825,10 +1865,9 @@
       loadoutTag: LABYRINTH_TAG,
       loadoutName: name
     };
-    const payloadText = JSON.stringify(payload);
-    const choices = Core().importChoices(payloadText);
+    const choices = Core().parseImportData ? Core().parseImportData(payload) : Core().importChoices(payload);
     if (choices.length !== 1) throw Error(`方案“${name}”配装内容无法识别。`);
-    return payloadText;
+    return payload;
   }
 
   function parseBundle(text) {
@@ -1859,7 +1898,7 @@
         const rawName = [entry.name, rawPayload?.loadoutName, monsterNames.length ? `迷宫·${monsterNames.join("/")}` : ""]
           .find(v => typeof v === "string" && v.trim());
         const name = Core().name(rawName);
-        const payloadText = normalizeEntryPayload(rawPayload, name);
+        const payload = normalizeEntryPayload(rawPayload, name);
         return {
           entryKey: `entry-${idx}`,
           name,
@@ -1867,7 +1906,7 @@
           monsterNames: monsterNames.length ? monsterNames : fallbackNames,
           sourceLoadoutIds: cleanPositiveIds(entry.sourceLoadoutIds),
           sourceLoadoutNames: cleanNames(entry.sourceLoadoutNames),
-          payloadText
+          payload
         };
       });
     }
@@ -1880,7 +1919,7 @@
       const rawName = [data.loadoutName, data.name, monsterNames.length ? `迷宫·${monsterNames.join("/")}` : "迷宫配装"]
         .find(v => typeof v === "string" && v.trim());
       const name = Core().name(rawName);
-      const payloadText = normalizeEntryPayload(data, name);
+      const payload = normalizeEntryPayload(data, name);
       return [{
         entryKey: "entry-0",
         name,
@@ -1888,7 +1927,7 @@
         monsterNames,
         sourceLoadoutIds: [],
         sourceLoadoutNames: [],
-        payloadText
+        payload
       }];
     }
 
@@ -1936,7 +1975,7 @@
     }
     let snapshot;
     try {
-      const targetRaw = Core().importSolo(item.payloadText, nativeRaw, characterId);
+      const targetRaw = Core().importSolo(item.payload ?? item.payloadText, nativeRaw, characterId);
       snapshot = Core().snapshot(targetRaw);
     } catch (error) {
       return {
@@ -2078,7 +2117,7 @@
           name: entry.name,
           monsters: entry.monsters || [],
           monsterNames: target.matchedMonsterNames?.length ? target.matchedMonsterNames : (entry.monsterNames || []),
-          payloadText: entry.payloadText,
+          payload: entry.payload,
           matchReason: target.matchReason
         };
         const evalResult = evaluateItem(base, target.targetLoadoutId, {
@@ -2135,7 +2174,7 @@
       if (!nativeRaw || nativeRaw.actionTypeHrid !== "/action_types/combat") {
         throw Error(`方案“${item.name}”尚未选择有效的目标战斗配装。`);
       }
-      const targetRaw = Core().importSolo(item.payloadText, nativeRaw, characterId);
+      const targetRaw = Core().importSolo(item.payload ?? item.payloadText, nativeRaw, characterId);
       const snapshot = Core().snapshot(targetRaw);
       return {
         raw: nativeRaw,
@@ -2175,13 +2214,23 @@
   const field = "selectedCharacterLoadoutId";
   const sessions = new Map();
   const id = value => Number.isSafeInteger(value) && value >= 0;
+  let cachedOrigin = "", cachedChar = 0, cachedType = "", cachedHrid = "", cachedScopeKey = "";
   function scope(props, state) {
     const action = props?.actionDetail, character = props?.characterInfo?.characterID;
     if (!Number.isSafeInteger(character) || character <= 0 ||
         typeof action?.hrid !== "string" || !action.hrid.startsWith("/actions/") ||
         typeof action.type !== "string" || !action.type.startsWith("/action_types/") ||
         state?.actionDetail?.hrid !== action.hrid || !Array.isArray(state.loadoutOptions)) return null;
-    return prefix + JSON.stringify([location.origin, character, action.type, action.hrid]);
+    const origin = location.origin;
+    if (origin === cachedOrigin && character === cachedChar && action.type === cachedType && action.hrid === cachedHrid) {
+      return cachedScopeKey;
+    }
+    cachedOrigin = origin;
+    cachedChar = character;
+    cachedType = action.type;
+    cachedHrid = action.hrid;
+    cachedScopeKey = prefix + JSON.stringify([origin, character, action.type, action.hrid]);
+    return cachedScopeKey;
   }
   function available(props, state, value) {
     if (!id(value) || !state.loadoutOptions.some(option => option.value === value && !option.disabled)) return false;
@@ -2269,10 +2318,12 @@
     });
   }
   function tick() {
-    const contexts = app.Adapter.actionContexts(), active = new Set(contexts.map(ctx => ctx.controller));
+    if (document.hidden) return;
+    const contexts = app.Adapter.actionContexts();
+    const byController = new Map(contexts.map(ctx => [ctx.controller, ctx]));
     for (const session of sessions.values()) {
-      const ctx = contexts.find(ctx => ctx.controller === session.controller);
-      if (!active.has(session.controller) || ctx.panel !== session.panel) detach(session);
+      const ctx = byController.get(session.controller);
+      if (!ctx || ctx.panel !== session.panel) detach(session);
     }
     for (const ctx of contexts) {
       try {
@@ -2308,16 +2359,74 @@
   function start() {
     if (started) return;
     started = true;
-    let queued = false;
-    const schedule = () => {
-      if (queued) return;
-      queued = true;
-      queueMicrotask(() => { queued = false; tick(); });
+    const actionSelector = '[class*="SkillActionDetail_skillActionDetail__"]';
+    const interactiveSelector = `${actionSelector}, [role="listbox"], [role="option"]`;
+    let lastTickAt = 0, scheduledTimer = null, scheduledFrame = 0;
+    const fire = () => {
+      scheduledTimer = null;
+      scheduledFrame = 0;
+      lastTickAt = Date.now();
+      tick();
     };
-    new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    const schedule = () => {
+      if (document.hidden || scheduledTimer || scheduledFrame) return;
+      const elapsed = Date.now() - lastTickAt;
+      if (elapsed >= 100) {
+        if (typeof requestAnimationFrame === "function") scheduledFrame = requestAnimationFrame(fire);
+        else scheduledTimer = setTimeout(fire, 16);
+      } else {
+        scheduledTimer = setTimeout(() => {
+          scheduledTimer = null;
+          if (typeof requestAnimationFrame === "function") scheduledFrame = requestAnimationFrame(fire);
+          else fire();
+        }, 100 - elapsed);
+      }
+    };
+    const containsActiveSession = node => {
+      for (const session of sessions.values()) {
+        if (!session.panel.isConnected || node.contains(session.panel)) return true;
+      }
+      return false;
+    };
+    const isRelevantRecord = record => {
+      const target = record.target;
+      if (target.nodeType !== 1 || target.hasAttribute?.("data-mwi-action-memory-status")) return false;
+      if (record.type === "attributes") {
+        if (target.closest(actionSelector)) return true;
+        if (sessions.size > 0 && containsActiveSession(target)) return true;
+        return record.attributeName === "hidden" && Boolean(target.querySelector(actionSelector));
+      }
+      if (target.closest(actionSelector)) {
+        for (const list of [record.addedNodes, record.removedNodes]) {
+          for (const node of list) {
+            if (node.nodeType !== 1 || !node.hasAttribute("data-mwi-action-memory-status")) return true;
+          }
+        }
+        return false;
+      }
+      if (sessions.size > 0 && containsActiveSession(target)) return true;
+      for (const node of record.addedNodes) {
+        if (node.nodeType === 1 && !node.hasAttribute("data-mwi-action-memory-status") &&
+            (node.matches(actionSelector) || node.querySelector(actionSelector))) return true;
+      }
+      for (const node of record.removedNodes) {
+        if (node.nodeType === 1 && !node.hasAttribute("data-mwi-action-memory-status") &&
+            (node.matches(actionSelector) || node.querySelector(actionSelector))) return true;
+      }
+      return false;
+    };
+    new MutationObserver(records => {
+      if (document.hidden) return;
+      if (records.some(isRelevantRecord)) schedule();
+    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden"] });
+    const onInteraction = event => {
+      if (document.hidden) return;
+      if (sessions.size === 0 && !event.target?.closest?.(interactiveSelector)) return;
+      tick();
+    };
     // Capture before the first menu interaction, including portals and keyboard use.
-    document.addEventListener("pointerdown", tick, true);
-    document.addEventListener("keydown", tick, true);
+    document.addEventListener("pointerdown", onInteraction, { capture: true, passive: true });
+    document.addEventListener("keydown", onInteraction, true);
     document.addEventListener("keydown", reselect, true);
     document.addEventListener("click", reselect, true);
     document.addEventListener("visibilitychange", tick);
@@ -2332,7 +2441,10 @@
   const app = root.MWILoadoutScenes;
   let opening;
   const listeners = new Set();
-  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-virtual-loadouts") : null;
+  let channel = null;
+  if (typeof BroadcastChannel === "function") {
+    try { channel = new BroadcastChannel("mwi-layu-virtual-loadouts"); } catch (_) { channel = null; }
+  }
   channel?.addEventListener("message", event => emitChange(event.data));
   function watch(fn) {
     listeners.add(fn);
@@ -2511,16 +2623,29 @@
       catch (_) { return app.Core.stable(scene.snapshot); }
     };
     return transaction(scope, "readwrite", (rows, store) => {
-      const existing = [...rows], additions = [], updates = [], conflicts = [], names = new Set();
+      const boards = new Set(), byName = new Map();
+      for (const row of rows) {
+        if (row.board) boards.add(row.board);
+        else {
+          const rowName = row.scenes[0]?.name;
+          if (rowName !== undefined) {
+            let list = byName.get(rowName);
+            if (!list) { list = []; byName.set(rowName, list); }
+            list.push(row);
+          }
+        }
+      }
+      const additions = [], updates = [], conflicts = [], names = new Set();
       let added = 0, skipped = 0;
       for (const item of parsed) {
         if (item.board) {
-          if (existing.some(row => row.board === item.board)) { skipped++; continue; }
+          if (boards.has(item.board)) { skipped++; continue; }
+          boards.add(item.board);
         } else {
           const name = item.scenes[0].name;
           if (names.has(name)) throw Error("备份中有重复名称，请先区分名称再导入。");
           names.add(name);
-          const matches = rows.filter(row => !row.board && row.scenes[0]?.name === name);
+          const matches = byName.get(name) || [];
           const replacements = matches.map(row => ({
             ...row.scenes[0], snapshot: mergeImportedSnapshot(item.scenes[0].snapshot, row.scenes[0])
           }));
@@ -2535,7 +2660,6 @@
           }
         }
         additions.push(item);
-        existing.push(item);
         added++;
       }
       const signature = list => app.Core.stable(list.map(row => [row.key, row.token, row.scenes]).sort((a, b) => a[0].localeCompare(b[0])));
@@ -2574,8 +2698,10 @@
     const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: app.Core.preserveLabyrinthSlots(rebound, raw) };
     const row = await app.Store.create(ctx, title);
     if (typeof BroadcastChannel === "function") {
-      const channel = new BroadcastChannel("mwi-layu-loadout-scenes");
-      channel.postMessage({ scope: ctx.scope }); channel.close();
+      try {
+        const ch = new BroadcastChannel("mwi-layu-loadout-scenes");
+        ch.postMessage({ scope: ctx.scope }); ch.close();
+      } catch (_) { /* BroadcastChannel is optional. */ }
     }
     return row;
   }
@@ -2661,6 +2787,12 @@
     return class NativePreview extends React.Component {
       state = { failed: false };
       static getDerivedStateFromError() { return { failed: true }; }
+      shouldComponentUpdate(nextProps, nextState) {
+        return this.state.failed !== nextState.failed ||
+          this.props.snapshot !== nextProps.snapshot ||
+          this.props.nativeProps?.t !== nextProps.nativeProps?.t ||
+          this.props.getCatalog !== nextProps.getCatalog;
+      }
       componentDidUpdate(previous) {
         if (this.state.failed && previous.snapshot !== this.props.snapshot) this.setState({ failed: false });
       }
@@ -2693,33 +2825,34 @@
     feet: [4, 2], charm: [4, 5]
   };
 
-  let cachedRawKey = "", cachedParsed = null;
+  let cachedParsed = null, cachedBaseCatalog = null;
+  const cachedSprites = {};
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("storage", event => {
+      if (!event || event.key === null || event.key === "initClientData") {
+        cachedParsed = null;
+        cachedBaseCatalog = null;
+      }
+    });
+  }
   function readClientData(codec) {
+    if (cachedParsed) return cachedParsed;
     const cached = root.localStorage.getItem("initClientData");
     if (!cached) throw Error("物品目录尚未加载，请刷新游戏后重试。");
-    const key = cached.length + ":" + cached.slice(0, 24) + ":" + cached.slice(-24);
-    if (key === cachedRawKey && cachedParsed) return cachedParsed;
     let data;
     try { data = JSON.parse(cached.trimStart().startsWith("{") ? cached : codec?.decompressFromUTF16(cached)); }
     catch (_) { throw Error("物品目录无法读取，请刷新游戏后重试。"); }
     if (!data?.itemDetailMap || !data.abilityDetailMap) throw Error("物品目录不完整，请刷新游戏后重试。");
-    cachedRawKey = key;
     cachedParsed = data;
     return data;
   }
 
-  function catalog(codec, loadedSprites = {}) {
+  function catalogData(codec) {
     const data = readClientData(codec);
+    if (cachedBaseCatalog && cachedBaseCatalog.items === data.itemDetailMap) return cachedBaseCatalog;
     const multTable = data.enhancementLevelTotalBonusMultiplierTable || {};
     const levels = Object.keys(multTable).map(Number).filter(Number.isSafeInteger);
-    const sprites = { ...loadedSprites };
-    // Reuse the page's own versioned assets, on either game domain. No fixed hashes.
-    for (const use of document.querySelectorAll("svg use")) {
-      const href = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
-      const match = /(?:^|\/)(items|abilities|skills)_sprite\.[^/#]+\.svg#/.exec(href);
-      if (match) sprites[match[1]] = href.split("#")[0];
-    }
-    return {
+    cachedBaseCatalog = {
       items: data.itemDetailMap,
       abilities: data.abilityDetailMap,
       comparators: data.combatTriggerComparatorDetailMap || {},
@@ -2729,9 +2862,31 @@
       combatStyles: data.combatStyleDetailMap || {},
       damageTypes: data.damageTypeDetailMap || {},
       multipliers: multTable,
-      sprites,
       maxLevel: levels.length ? Math.max(...levels) : 20
     };
+    return cachedBaseCatalog;
+  }
+
+  function resolveSprites(loadedSprites = {}) {
+    for (const key of ["items", "abilities", "skills"]) {
+      if (!cachedSprites[key] && loadedSprites?.[key]) cachedSprites[key] = loadedSprites[key];
+    }
+    if ((!cachedSprites.items || !cachedSprites.abilities || !cachedSprites.skills) && typeof document !== "undefined") {
+      // Reuse the page's own versioned assets, on either game domain. No fixed hashes.
+      for (const use of document.querySelectorAll("svg use")) {
+        const href = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
+        const match = /(?:^|\/)(items|abilities|skills)_sprite\.[^/#]+\.svg#/.exec(href);
+        if (match && !cachedSprites[match[1]]) {
+          cachedSprites[match[1]] = href.split("#")[0];
+          if (cachedSprites.items && cachedSprites.abilities && cachedSprites.skills) break;
+        }
+      }
+    }
+    return { ...cachedSprites };
+  }
+
+  function catalog(codec, loadedSprites = {}) {
+    return { ...catalogData(codec), sprites: resolveSprites(loadedSprites) };
   }
   const enhanceable = detail => Array.isArray(detail?.enhancementCosts) && detail.enhancementCosts.length > 0;
   function empty() {
@@ -2854,7 +3009,7 @@
   function clearDraft(owner) {
     try { root.localStorage?.removeItem(draftKey(owner)); } catch (_) { /* Ignore storage errors. */ }
   }
-  app.VirtualDraft = Object.freeze({ catalog, empty, portable, share, parse, equip, enhanceable, readDraft, saveDraft, clearDraft });
+  app.VirtualDraft = Object.freeze({ readClientData, catalogData, catalog, empty, portable, share, parse, equip, enhanceable, readDraft, saveDraft, clearDraft });
 
   // Native-style hover detail tooltip for equipment, tools, abilities, food & drinks.
   const SKILL_ZH = {
@@ -3104,7 +3259,7 @@
   }
 
   const tooltip = (() => {
-    let box = null, currentAnchor = null, listenersBound = false;
+    let box = null, currentAnchor = null, listenersBound = false, scrollFrame = 0;
     function restoreTitle(node) {
       if (node?.dataset && Object.hasOwn(node.dataset, "mwiSavedTitle")) {
         if (node.dataset.mwiSavedTitle) node.setAttribute("title", node.dataset.mwiSavedTitle);
@@ -3113,6 +3268,10 @@
     }
     function hide(anchor) {
       if (anchor && currentAnchor && anchor !== currentAnchor) return;
+      if (scrollFrame && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollFrame);
+        scrollFrame = 0;
+      }
       restoreTitle(currentAnchor);
       currentAnchor = null;
       if (box) box.hidden = true;
@@ -3129,13 +3288,18 @@
         listenersBound = true;
         const dismiss = () => hide();
         const onScroll = () => {
-          if (!box || box.hidden) return;
-          if (currentAnchor?.isConnected && currentAnchor.matches?.(":hover")) position(box, currentAnchor);
-          else hide();
+          if (!box || box.hidden || scrollFrame) return;
+          const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : fn => setTimeout(fn, 16);
+          scrollFrame = raf(() => {
+            scrollFrame = 0;
+            if (!box || box.hidden) return;
+            if (currentAnchor?.isConnected && currentAnchor.matches?.(":hover")) position(box, currentAnchor);
+            else hide();
+          });
         };
-        root.addEventListener("scroll", onScroll, true);
-        root.addEventListener("resize", dismiss);
-        root.addEventListener("pointerdown", dismiss, true);
+        root.addEventListener("scroll", onScroll, { capture: true, passive: true });
+        root.addEventListener("resize", dismiss, { passive: true });
+        root.addEventListener("pointerdown", dismiss, { capture: true, passive: true });
       }
       return box;
     }
@@ -3296,11 +3460,21 @@
         };
       }
       componentDidMount() { this.alive = true; this.nameInput?.focus(); }
-      componentDidUpdate() { this.persistDraft(); }
+      componentDidUpdate() { this.schedulePersistDraft(); }
       componentWillUnmount() {
         this.alive = false;
         tooltip.hide();
+        clearTimeout(this.draftTimer);
+        this.draftTimer = null;
         this.persistDraft();
+      }
+      schedulePersistDraft() {
+        if (!this.state.dirty || this.cleared) return;
+        clearTimeout(this.draftTimer);
+        this.draftTimer = setTimeout(() => {
+          this.draftTimer = null;
+          this.persistDraft();
+        }, 250);
       }
       persistDraft() {
         if (!this.state.dirty || this.cleared) return;
@@ -3325,7 +3499,7 @@
       }
       requestClose = () => {
         if (this.state.dirty && !this.state.discard) this.setState({ discard: true });
-        else { this.cleared = true; tooltip.hide(); this.props.onCancel(); }
+        else { this.cleared = true; clearTimeout(this.draftTimer); this.draftTimer = null; tooltip.hide(); this.props.onCancel(); }
       };
       select(id) {
         const { kind, slot } = this.state, data = this.props.catalog;
@@ -3369,6 +3543,8 @@
           attemptKey = Core.stable([title, snapshot, asNew]);
           const expected = this.state.overwrite?.key === attemptKey ? this.state.overwrite.entry : null;
           this.cleared = true;
+          clearTimeout(this.draftTimer);
+          this.draftTimer = null;
           tooltip.hide();
           await this.props.onSave(title, snapshot, asNew, expected);
         } catch (error) {
@@ -3386,6 +3562,37 @@
       hideTip(event) {
         tooltip.hide(event?.currentTarget);
       }
+      getSlotCandidates(data, kind, slot, actionTypeHrid) {
+        const t = this.props.nativeProps?.t;
+        const cache = this.candidateCache;
+        if (cache && cache.data === data && cache.kind === kind && cache.slot === slot &&
+            cache.actionTypeHrid === actionTypeHrid && cache.t === t) {
+          return cache.entries;
+        }
+        const isAbility = kind === "ability";
+        const entries = [];
+        for (const [id, detail] of Object.entries(isAbility ? data.abilities : data.items)) {
+          if (kind === "equipment") {
+            const type = detail.equipmentDetail?.type?.split("/").pop();
+            if (type !== slot && !(slot === "main_hand" && type === "two_hand")) continue;
+          } else if (isAbility) {
+            if (Boolean(detail.isSpecialAbility) !== (slot === 1)) continue;
+          } else if (detail.categoryHrid !== "/item_categories/" + kind || !detail.consumableDetail ||
+              (actionTypeHrid && !detail.consumableDetail.usableInActionTypeMap?.[actionTypeHrid])) {
+            continue;
+          }
+          const label = this.itemName(id, isAbility);
+          entries.push({
+            id,
+            detail,
+            label,
+            search: (label + " " + (detail.name || "") + " " + id).toLowerCase()
+          });
+        }
+        entries.sort((a, b) => (a.detail.sortIndex || 0) - (b.detail.sortIndex || 0));
+        this.candidateCache = { data, kind, slot, actionTypeHrid, t, entries };
+        return entries;
+      }
       render() {
         const { raw, title, kind, slot, query, enhancement, batch, notice, busy } = this.state, data = this.props.catalog;
         const combat = raw.actionTypeHrid === "/action_types/combat";
@@ -3394,16 +3601,11 @@
         const canEnhanceCurrent = !current || enhanceable(data.items[current.itemHrid]);
         const enhNum = Math.max(0, Math.min(data.maxLevel, Number.isFinite(Number(enhancement)) ? Math.trunc(Number(enhancement)) : 0));
         const presets = ENHANCEMENT_PRESETS.filter(n => n <= data.maxLevel);
-        const candidates = Object.entries(kind === "ability" ? data.abilities : data.items).filter(([id, detail]) => {
-          if (kind === "equipment") {
-            const type = detail.equipmentDetail?.type?.split("/").pop();
-            if (type !== slot && !(slot === "main_hand" && type === "two_hand")) return false;
-          } else if (kind === "ability") {
-            if (Boolean(detail.isSpecialAbility) !== (slot === 1)) return false;
-          } else if (detail.categoryHrid !== "/item_categories/" + kind || !detail.consumableDetail ||
-            raw.actionTypeHrid && !detail.consumableDetail.usableInActionTypeMap?.[raw.actionTypeHrid]) return false;
-          return !query || (this.itemName(id, kind === "ability") + " " + (detail.name || "") + " " + id).toLowerCase().includes(query.trim().toLowerCase());
-        }).sort((a, b) => (a[1].sortIndex || 0) - (b[1].sortIndex || 0));
+        const slotCandidates = this.getSlotCandidates(data, kind, slot, raw.actionTypeHrid || "");
+        const normalizedQuery = query.trim().toLowerCase();
+        const candidates = normalizedQuery
+          ? slotCandidates.filter(entry => entry.search.includes(normalizedQuery))
+          : slotCandidates;
 
         const btn = (text, onClick, extra = {}) => h("button", {
           type: "button", className: "mwi-overview-button", onClick, disabled: busy, ...extra
@@ -3570,7 +3772,7 @@
                     onKeyDown: e => {
                       if (e.key === "Enter") {
                         e.preventDefault();
-                        if (candidates.length) this.select(candidates[0][0]);
+                        if (candidates.length) this.select(candidates[0].id);
                       } else if (e.key === "Escape" && query) {
                         e.stopPropagation();
                         this.setState({ query: "" });
@@ -3579,7 +3781,7 @@
                     onChange: e => this.setState({ query: e.target.value })
                   }),
                   h("div", { className: "mwi-draft-candidates", role: "group", "aria-label": `${slotLabel}可选内容` },
-                    candidates.map(([id, detail]) => {
+                    candidates.map(({ id, detail, label }) => {
                       const previewEnh = kind === "equipment" && enhanceable(detail) ? enhNum : 0;
                       return h("button", {
                         type: "button", key: id,
@@ -3591,7 +3793,7 @@
                         onMouseLeave: e => this.hideTip(e),
                         onFocus: e => this.showTip(e, kind, id, previewEnh),
                         onBlur: e => this.hideTip(e)
-                      }, icon(data, id, "mwi-draft-candidate-icon"), h("span", null, this.itemName(id, kind === "ability")));
+                      }, icon(data, id, "mwi-draft-candidate-icon"), h("span", null, label));
                     }),
                     !candidates.length && h("p", { className: "mwi-virtual-empty" }, "没有匹配的物品")))),
 
@@ -3926,17 +4128,35 @@
         }
       }
       fail(error) { if (this.alive) this.setState({ notice: error.message, noticeError: true, loading: false }); }
-      reload = async () => {
-        const entries = await app.Virtual.list(this.props.owner);
-        if (this.alive) {
-          const signature = JSON.stringify(entries);
-          if (signature !== this.signature) {
-            this.signature = signature;
-            this.setState({ entries, loading: false });
-          } else if (this.state.loading) {
-            this.setState({ loading: false });
-          }
+      reload = () => {
+        if (this.reloadPromise) {
+          if (this.reloadStarted) this.reloadAgain = true;
+          return this.reloadPromise;
         }
+        this.reloadStarted = false;
+        this.reloadAgain = false;
+        this.reloadPromise = Promise.resolve().then(async () => {
+          try {
+            do {
+              this.reloadStarted = true;
+              this.reloadAgain = false;
+              const entries = await app.Virtual.list(this.props.owner);
+              if (!this.alive) return;
+              const signature = JSON.stringify(entries);
+              if (signature !== this.signature) {
+                this.signature = signature;
+                this.setState({ entries, loading: false });
+              } else if (this.state.loading) {
+                this.setState({ loading: false });
+              }
+            } while (this.reloadAgain && this.alive);
+          } finally {
+            this.reloadPromise = null;
+            this.reloadStarted = false;
+            this.reloadAgain = false;
+          }
+        });
+        return this.reloadPromise;
       };
       edit = (entry = null, scene = null, draft = null) => {
         if (this.state.editor) {
@@ -4171,7 +4391,7 @@
 (function (root) {
   "use strict";
   const app = root.MWILoadoutScenes;
-  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-lab-import-panel,\n.mwi-lab-import-toast,\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n\n/* One-Click Labyrinth Batch Import Panel */\n.mwi-lab-import-panel {\n  margin-block: 0 .75rem;\n  padding: .65rem .75rem;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 9px;\n  background: var(--mwi-drawer);\n  color: var(--mwi-text);\n  text-align: start;\n}\n.mwi-lab-import-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .5rem;\n  margin-block-end: .5rem;\n}\n.mwi-lab-import-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-lab-import-head-actions {\n  display: flex;\n  align-items: center;\n  gap: .25rem;\n}\n.mwi-lab-import-hint {\n  margin: 0 0 .45rem;\n  font-size: .8rem;\n  color: var(--mwi-text-muted);\n}\n.mwi-lab-import-input-box {\n  display: grid;\n  gap: .45rem;\n}\n.mwi-lab-import-textarea {\n  width: 100%;\n  box-sizing: border-box;\n  min-height: 4.5rem;\n  padding: .45rem .55rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .8rem;\n  resize: vertical;\n}\n.mwi-lab-import-textarea:focus {\n  outline: 2px solid #9ecfff;\n  outline-offset: 1px;\n}\n.mwi-lab-import-actions,\n.mwi-lab-import-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-lab-import-actions-right {\n  display: flex;\n  align-items: center;\n  gap: .35rem;\n  margin-inline-start: auto;\n}\n.mwi-lab-import-file-btn {\n  cursor: pointer;\n}\n.mwi-lab-import-list {\n  list-style: none;\n  margin: 0 0 .55rem;\n  padding: 0;\n  display: grid;\n  gap: .3rem;\n  max-height: 20rem;\n  overflow-y: auto;\n}\n.mwi-lab-import-row {\n  display: grid;\n  grid-template-columns: auto minmax(7.5rem, 1fr) minmax(8.5rem, 13rem) auto;\n  align-items: center;\n  gap: .45rem;\n  padding: .35rem .45rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line-soft);\n  border-radius: 7px;\n  font-size: .82rem;\n}\n.mwi-lab-import-row.is-unchecked {\n  opacity: .62;\n}\n.mwi-lab-import-check {\n  width: 15px;\n  height: 15px;\n  margin: 0;\n  accent-color: var(--mwi-accent);\n  cursor: pointer;\n}\n.mwi-lab-import-name-col {\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: .08rem;\n}\n.mwi-lab-import-name {\n  font-weight: 500;\n  color: var(--mwi-text);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.mwi-lab-import-monsters {\n  font-size: .74rem;\n  color: var(--mwi-text-muted);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.mwi-lab-import-select {\n  width: 100%;\n  min-width: 0;\n  min-height: 1.75rem;\n  padding: .16rem .4rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .8rem;\n}\n.mwi-lab-import-select:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 1px;\n}\n.mwi-lab-import-status {\n  padding: .12rem .45rem;\n  border-radius: 999px;\n  font-size: .74rem;\n  font-weight: 600;\n  white-space: nowrap;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-lab-import-status.is-replace {\n  background: rgba(76, 99, 196, 0.24);\n  color: #b7c7ff;\n  border: 1px solid rgba(132, 154, 248, 0.42);\n}\n.mwi-lab-import-status.is-create {\n  background: rgba(106, 216, 154, 0.16);\n  color: var(--mwi-ok);\n  border: 1px solid rgba(106, 216, 154, 0.36);\n}\n.mwi-lab-import-status.is-unchanged {\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  border: 1px solid var(--mwi-line);\n}\n.mwi-lab-import-status.is-warn {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n  border: 1px solid var(--mwi-warn-line);\n}\n.mwi-lab-import-status.is-danger {\n  background: var(--mwi-danger-bg);\n  color: var(--mwi-danger);\n  border: 1px solid var(--mwi-danger-line);\n}\n.mwi-lab-import-summary {\n  font-size: .8rem;\n  color: var(--mwi-text-muted);\n}\n.mwi-lab-import-summary.is-danger {\n  color: var(--mwi-danger);\n}\n.mwi-lab-import-error {\n  margin: .45rem 0 0;\n  padding: .38rem .55rem;\n  border-radius: 6px;\n  background: var(--mwi-danger-bg);\n  border: 1px solid var(--mwi-danger-line);\n  color: var(--mwi-danger);\n  font-size: .8rem;\n}\n.mwi-lab-import-toast {\n  margin: 0 0 .65rem;\n  padding: .42rem .65rem;\n  border-radius: 7px;\n  background: rgba(106, 216, 154, 0.12);\n  border: 1px solid rgba(106, 216, 154, 0.35);\n  color: var(--mwi-ok);\n  font-size: .82rem;\n  text-align: start;\n}\n@media (max-width: 640px) {\n  .mwi-lab-import-row {\n    grid-template-columns: auto 1fr auto;\n  }\n  .mwi-lab-import-select {\n    grid-column: 2 / 4;\n  }\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border-bottom: 1px solid var(--mwi-warn-line);\n  color: var(--mwi-warn);\n  font-size: .81rem;\n}\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12) !important;\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
+  const css = "/* Overview & Virtual Loadouts — Minimalist Dark Surface System\n   Principles: tonal elevation over heavy borders, ghost-first utilities,\n   single-hue functional accents, crisp tabular numerals. */\n\n.mwi-overview-toolbar,\n[data-mwi-loadout-overview],\n.mwi-lab-import-panel,\n.mwi-lab-import-toast,\n.mwi-virtual-panel {\n  --mwi-inset: #131620;\n  --mwi-drawer: #151824;\n  --mwi-surface: #1b1e2b;\n  --mwi-surface-head: rgba(255, 255, 255, 0.025);\n  --mwi-hover: rgba(255, 255, 255, 0.07);\n  --mwi-active-pill: rgba(255, 255, 255, 0.11);\n  --mwi-line: rgba(255, 255, 255, 0.075);\n  --mwi-line-soft: rgba(255, 255, 255, 0.05);\n  --mwi-line-strong: rgba(255, 255, 255, 0.14);\n  --mwi-text: #eef0f8;\n  --mwi-text-muted: #969db8;\n  --mwi-text-faint: #6c7391;\n  --mwi-accent: #4c63c4;\n  --mwi-accent-hover: #5a72d4;\n  --mwi-accent-line: rgba(132, 154, 248, 0.55);\n  --mwi-ok: #6ad89a;\n  --mwi-warn: #f2c46d;\n  --mwi-warn-bg: rgba(242, 196, 109, 0.11);\n  --mwi-warn-line: rgba(242, 196, 109, 0.34);\n  --mwi-danger: #ec868e;\n  --mwi-danger-bg: rgba(236, 134, 142, 0.14);\n  --mwi-danger-line: rgba(236, 134, 142, 0.48);\n  --mwi-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n\n.mwi-overview-toolbar [hidden],\n.mwi-overview-card [hidden],\n.mwi-virtual-panel [hidden] {\n  display: none !important;\n}\n\n/* Overview Toolbar */\n.mwi-overview-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem .65rem;\n  margin-block: .2rem .75rem;\n  text-align: start;\n}\n.mwi-overview-segmented {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n}\n.mwi-overview-seg-btn {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 5px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .26rem .65rem;\n  min-height: 1.8rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-seg-btn:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-seg-btn.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-filter {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .4rem;\n  min-width: 0;\n}\n.mwi-overview-search {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-search-icon {\n  position: absolute;\n  inset-inline-start: .5rem;\n  width: 13px;\n  height: 13px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.6;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  pointer-events: none;\n  transition: color .14s ease;\n}\n.mwi-overview-search:focus-within { color: var(--mwi-text-muted); }\n.mwi-overview-search-input {\n  width: 8.75rem;\n  max-width: 100%;\n  min-height: 1.9rem;\n  padding: .22rem 1.55rem .22rem 1.7rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .82rem;\n  transition: width .16s var(--mwi-ease), border-color .14s ease, background-color .14s ease;\n}\n.mwi-overview-search-input::-webkit-search-cancel-button { display: none; }\n.mwi-overview-search-input::placeholder { color: var(--mwi-text-faint); }\n.mwi-overview-search-input:hover { border-color: var(--mwi-line-strong); }\n.mwi-overview-search-input:focus,\n.mwi-overview-search.has-value .mwi-overview-search-input {\n  width: 10.5rem;\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-search-clear {\n  position: absolute;\n  inset-inline-end: 3px;\n  width: 1.35rem;\n  height: 1.35rem;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  line-height: 1;\n  cursor: pointer;\n  transition: background-color .12s ease, color .12s ease;\n}\n.mwi-overview-search-clear:hover { background: var(--mwi-hover); color: #ffffff; }\n\n.mwi-overview-filter-tabs {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n.mwi-overview-filter-tab {\n  color: var(--mwi-text-muted);\n  background: transparent;\n  border: 0;\n  border-radius: 6px;\n  font: inherit;\n  font-size: .82rem;\n  font-weight: 500;\n  padding: .28rem .58rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-filter-tab:hover { color: var(--mwi-text); background: var(--mwi-hover); }\n.mwi-overview-filter-tab.is-active {\n  background: var(--mwi-active-pill);\n  color: #ffffff;\n}\n\n.mwi-overview-toolbar-right {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .25rem;\n  margin-inline-start: auto;\n}\n.mwi-overview-toolbar-note {\n  flex: 0 0 100%;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n\n/* One-Click Labyrinth Batch Import Panel */\n.mwi-lab-import-panel {\n  margin-block: 0 .75rem;\n  padding: .65rem .75rem;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 9px;\n  background: var(--mwi-drawer);\n  color: var(--mwi-text);\n  text-align: start;\n}\n.mwi-lab-import-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .5rem;\n  margin-block-end: .5rem;\n}\n.mwi-lab-import-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-lab-import-head-actions {\n  display: flex;\n  align-items: center;\n  gap: .25rem;\n}\n.mwi-lab-import-hint {\n  margin: 0 0 .45rem;\n  font-size: .8rem;\n  color: var(--mwi-text-muted);\n}\n.mwi-lab-import-input-box {\n  display: grid;\n  gap: .45rem;\n}\n.mwi-lab-import-textarea {\n  width: 100%;\n  box-sizing: border-box;\n  min-height: 4.5rem;\n  padding: .45rem .55rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  font: inherit;\n  font-size: .8rem;\n  resize: vertical;\n}\n.mwi-lab-import-textarea:focus {\n  outline: 2px solid #9ecfff;\n  outline-offset: 1px;\n}\n.mwi-lab-import-actions,\n.mwi-lab-import-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-lab-import-actions-right {\n  display: flex;\n  align-items: center;\n  gap: .35rem;\n  margin-inline-start: auto;\n}\n.mwi-lab-import-file-btn {\n  cursor: pointer;\n}\n.mwi-lab-import-list {\n  list-style: none;\n  margin: 0 0 .55rem;\n  padding: 0;\n  display: grid;\n  gap: .3rem;\n  max-height: 20rem;\n  overflow-y: auto;\n}\n.mwi-lab-import-row {\n  display: grid;\n  grid-template-columns: auto minmax(7.5rem, 1fr) minmax(8.5rem, 13rem) auto;\n  align-items: center;\n  gap: .45rem;\n  padding: .35rem .45rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line-soft);\n  border-radius: 7px;\n  font-size: .82rem;\n}\n.mwi-lab-import-row.is-unchecked {\n  opacity: .62;\n}\n.mwi-lab-import-check {\n  width: 15px;\n  height: 15px;\n  margin: 0;\n  accent-color: var(--mwi-accent);\n  cursor: pointer;\n}\n.mwi-lab-import-name-col {\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: .08rem;\n}\n.mwi-lab-import-name {\n  font-weight: 500;\n  color: var(--mwi-text);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.mwi-lab-import-monsters {\n  font-size: .74rem;\n  color: var(--mwi-text-muted);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.mwi-lab-import-select {\n  width: 100%;\n  min-width: 0;\n  min-height: 1.75rem;\n  padding: .16rem .4rem;\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .8rem;\n}\n.mwi-lab-import-select:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 1px;\n}\n.mwi-lab-import-status {\n  padding: .12rem .45rem;\n  border-radius: 999px;\n  font-size: .74rem;\n  font-weight: 600;\n  white-space: nowrap;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-lab-import-status.is-replace {\n  background: rgba(76, 99, 196, 0.24);\n  color: #b7c7ff;\n  border: 1px solid rgba(132, 154, 248, 0.42);\n}\n.mwi-lab-import-status.is-create {\n  background: rgba(106, 216, 154, 0.16);\n  color: var(--mwi-ok);\n  border: 1px solid rgba(106, 216, 154, 0.36);\n}\n.mwi-lab-import-status.is-unchanged {\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  border: 1px solid var(--mwi-line);\n}\n.mwi-lab-import-status.is-warn {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n  border: 1px solid var(--mwi-warn-line);\n}\n.mwi-lab-import-status.is-danger {\n  background: var(--mwi-danger-bg);\n  color: var(--mwi-danger);\n  border: 1px solid var(--mwi-danger-line);\n}\n.mwi-lab-import-summary {\n  font-size: .8rem;\n  color: var(--mwi-text-muted);\n}\n.mwi-lab-import-summary.is-danger {\n  color: var(--mwi-danger);\n}\n.mwi-lab-import-error {\n  margin: .45rem 0 0;\n  padding: .38rem .55rem;\n  border-radius: 6px;\n  background: var(--mwi-danger-bg);\n  border: 1px solid var(--mwi-danger-line);\n  color: var(--mwi-danger);\n  font-size: .8rem;\n}\n.mwi-lab-import-toast {\n  margin: 0 0 .65rem;\n  padding: .42rem .65rem;\n  border-radius: 7px;\n  background: rgba(106, 216, 154, 0.12);\n  border: 1px solid rgba(106, 216, 154, 0.35);\n  color: var(--mwi-ok);\n  font-size: .82rem;\n  text-align: start;\n}\n@media (max-width: 640px) {\n  .mwi-lab-import-row {\n    grid-template-columns: auto 1fr auto;\n  }\n  .mwi-lab-import-select {\n    grid-column: 2 / 4;\n  }\n}\n.mwi-overview-empty-filter {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding: .7rem .85rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n  color: var(--mwi-text-muted);\n  font-size: .84rem;\n}\n\n.mwi-overview-seg-btn:focus-visible,\n.mwi-overview-filter-tab:focus-visible,\n.mwi-overview-search-input:focus-visible,\n.mwi-overview-button:focus-visible,\n.mwi-overview-fold:focus-visible,\n.mwi-virtual-pill:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n/* Overview Grid & Cards */\n[data-mwi-loadout-overview] {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18.5rem), 1fr));\n  align-items: start;\n  gap: .75rem;\n  text-align: start;\n}\n.mwi-overview-card {\n  container-type: inline-size;\n  min-width: 0;\n  border: 1px solid var(--mwi-line);\n  border-radius: var(--radius-sm, 9px);\n  background: var(--mwi-surface);\n  color: var(--mwi-text);\n  transition: border-color .16s var(--mwi-ease), box-shadow .18s var(--mwi-ease);\n}\n.mwi-overview-card:hover {\n  border-color: var(--mwi-line-strong);\n}\n.mwi-overview-card-active {\n  border-color: var(--mwi-accent-line);\n  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);\n}\n.mwi-overview-card-active:hover {\n  border-color: rgba(142, 164, 255, 0.72);\n}\n.mwi-overview-card-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .25rem .35rem;\n  min-height: 2.45rem;\n  padding: .25rem .5rem;\n  background: var(--mwi-surface-head);\n  border-block-end: 1px solid var(--mwi-line-soft);\n  border-start-start-radius: inherit;\n  border-start-end-radius: inherit;\n}\n.mwi-overview-card-collapsed .mwi-overview-card-head {\n  border-block-end: 0;\n  border-radius: inherit;\n}\n.mwi-overview-card-head h3 {\n  display: flex;\n  align-items: center;\n  flex: 1 1 6.5rem;\n  min-width: 0;\n  margin: 0;\n  font-size: .92rem;\n  font-weight: 600;\n  letter-spacing: -0.005em;\n}\n.mwi-overview-fold {\n  display: flex;\n  align-items: center;\n  gap: .32rem;\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 1.95rem;\n  padding: .15rem .28rem;\n  margin: 0;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease);\n}\n.mwi-overview-fold:hover { background: var(--mwi-hover); }\n.mwi-overview-chevron {\n  flex: 0 0 auto;\n  width: 12px;\n  height: 12px;\n  fill: none;\n  stroke: var(--mwi-text-faint);\n  stroke-width: 1.9;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n  transition: transform .15s var(--mwi-ease), stroke .14s ease;\n}\n.mwi-overview-chevron.is-open { transform: rotate(90deg); }\n.mwi-overview-fold:hover .mwi-overview-chevron { stroke: var(--mwi-text-muted); }\n.mwi-overview-name {\n  min-width: 0;\n  overflow-wrap: anywhere;\n  line-height: 1.3;\n}\n.mwi-overview-card-actions {\n  display: flex;\n  align-items: center;\n  gap: .15rem;\n  flex: 0 0 auto;\n  margin-inline-start: auto;\n}\n\n/* Buttons — Strict Hierarchy (Primary / Secondary / Ghost) */\n.mwi-overview-button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: .3rem;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.055);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n  font: inherit;\n  font-size: .81rem;\n  font-weight: 500;\n  padding: .24rem .55rem;\n  min-height: 1.85rem;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-overview-button:hover:not(:disabled) {\n  background: var(--mwi-active-pill);\n  border-color: var(--mwi-line-strong);\n  color: #ffffff;\n}\n.mwi-overview-button:disabled { opacity: .45; cursor: not-allowed; }\n\n.mwi-overview-ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n}\n.mwi-overview-ghost-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n\n.mwi-overview-primary {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-primary:hover:not(:disabled) {\n  background: var(--mwi-accent-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\n.mwi-overview-copy-btn { min-width: 5.2em; }\n.mwi-overview-copy-btn.is-copied,\n.mwi-overview-copy-btn.is-copied:hover:not(:disabled) {\n  color: var(--mwi-ok);\n}\n.mwi-overview-primary.is-copied,\n.mwi-overview-primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\n\n.mwi-overview-danger {\n  background: var(--mwi-danger-bg);\n  border-color: var(--mwi-danger-line);\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.72);\n}\n.mwi-overview-danger-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-danger);\n}\n.mwi-overview-danger-ghost:hover:not(:disabled) {\n  background: var(--mwi-danger-bg);\n  border-color: transparent;\n}\n.mwi-overview-icon-btn { min-width: 1.85rem; padding-inline: .32rem; }\n\n.mwi-overview-scenes-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--mwi-text-muted);\n  padding: .2rem .48rem;\n}\n.mwi-overview-scenes-btn:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  border-color: transparent;\n  color: var(--mwi-text);\n}\n.mwi-overview-scenes-active,\n.mwi-overview-scenes-active:hover:not(:disabled) {\n  background: var(--mwi-accent);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\n.mwi-overview-scene-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 1.1rem;\n  height: 1.1rem;\n  padding: 0 .28rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.09);\n  color: var(--mwi-text);\n  font-size: .72rem;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n.mwi-overview-scenes-active .mwi-overview-scene-count {\n  background: rgba(255, 255, 255, 0.22);\n  color: #ffffff;\n}\n\n/* Card Options & Native Slot Grid */\n.mwi-overview-options {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .1rem .6rem;\n  padding: .12rem .625rem;\n  border-block-end: 1px solid var(--mwi-line-soft);\n  background: transparent;\n}\n.mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { margin: 0; min-height: 1.85rem; }\n.mwi-overview-options [class*=\"MuiTypography-root\"] { font-size: .79rem; color: var(--mwi-text-muted); }\n.mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }\n\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] { min-width: 0; width: 100%; margin: 0; }\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_details__\"] [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_playerModel__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_abilities__\"],\n[data-mwi-loadout-overview] .mwi-overview-card [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-overview-tools {\n  grid-area: 5 / 1 / span 1 / -1;\n  margin-block-start: .25rem;\n  padding-top: .3rem;\n  border-top: 1px solid var(--mwi-line-soft);\n  font-size: .78rem;\n  color: var(--mwi-text-faint);\n}\n.mwi-overview-has-requirement { position: relative; }\n.mwi-overview-requirement {\n  position: absolute;\n  inset: .125rem .1875rem auto auto;\n  z-index: 1;\n  color: #ffc268;\n  font-size: .8125rem;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  text-shadow: 0 0 2px #171822, 0 1px 2px #171822;\n  pointer-events: none;\n}\n\n/* Virtual Loadouts & Subscriptions */\n.mwi-virtual-panel {\n  margin-block: 1.25rem .5rem;\n  padding-top: .9rem;\n  border-top: 1px solid var(--mwi-line);\n  text-align: start;\n  color: var(--mwi-text);\n}\n.mwi-virtual-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  margin-bottom: .7rem;\n}\n.mwi-virtual-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem;\n}\n.mwi-virtual-panel h2 {\n  margin: 0;\n  font-size: .95rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  letter-spacing: -0.005em;\n}\n.mwi-virtual-empty-inline { font-size: .82rem; color: var(--mwi-text-faint); }\n.mwi-virtual-empty { font-size: .82rem; color: var(--mwi-text-faint); margin: .35rem 0; }\n\n.mwi-virtual-panel input, .mwi-virtual-panel select {\n  background: var(--mwi-inset);\n  color: var(--mwi-text);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .32rem .55rem;\n  min-height: 1.9rem;\n  min-width: 0;\n  max-width: 100%;\n  font: inherit;\n  font-size: .82rem;\n  transition: border-color .14s ease;\n}\n.mwi-virtual-panel input::placeholder { color: var(--mwi-text-faint); }\n.mwi-virtual-panel :focus-visible { outline: 2px solid #9ecfff; outline-offset: 2px; }\n\n.mwi-virtual-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.5rem), 1fr));\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-virtual-card { padding: 0; overflow-wrap: anywhere; min-width: 0; }\n.mwi-virtual-card .mwi-overview-card-actions { gap: .08rem; }\n.mwi-virtual-card .mwi-overview-scenes-btn { padding: .2rem .35rem; font-size: .79rem; }\n.mwi-virtual-tag {\n  font-size: .72rem;\n  font-weight: 500;\n  padding: .1rem .42rem;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--mwi-text-muted);\n  white-space: nowrap;\n}\n.mwi-virtual-tag.mwi-virtual-warning {\n  background: var(--mwi-warn-bg);\n  color: var(--mwi-warn);\n}\n.mwi-virtual-body { padding: 0; }\n.mwi-virtual-pills {\n  display: flex;\n  flex-wrap: wrap;\n  gap: .25rem;\n  padding: .4rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-pill {\n  padding: .2rem .55rem;\n  min-height: 1.7rem;\n  border-radius: 5px;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .8rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color .14s var(--mwi-ease), color .14s ease;\n}\n.mwi-virtual-pill:hover { background: var(--mwi-hover); color: var(--mwi-text); }\n.mwi-virtual-pill.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-virtual-select-row {\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-virtual-select-row select { width: 100%; }\n.mwi-virtual-drawer {\n  display: grid;\n  gap: .45rem;\n  padding: .55rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line);\n}\n.mwi-virtual-adopt-form { display: grid; gap: .45rem; }\n.mwi-virtual-adopt-fields { display: grid; gap: .35rem; }\n.mwi-virtual-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: flex-end;\n  gap: .25rem;\n}\n.mwi-virtual-meta-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .79rem;\n}\n.mwi-virtual-meta { color: var(--mwi-text-faint); font-variant-numeric: tabular-nums; }\n.mwi-virtual-confirm {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n  font-size: .82rem;\n  color: var(--mwi-warn);\n}\n.mwi-virtual-hint { margin: 0; font-size: .81rem; }\n.mwi-virtual-notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(380px, calc(100vw - 36px));\n  margin: 0;\n  padding: .48rem .75rem;\n  font-size: .82rem;\n  color: var(--mwi-ok);\n  background: #171b29;\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);\n}\n.mwi-virtual-notice.mwi-virtual-warning {\n  color: var(--mwi-warn);\n  border-color: var(--mwi-warn-line);\n}\n.mwi-virtual-options {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: .3rem .55rem;\n  padding: .3rem .625rem;\n  border-bottom: 1px solid var(--mwi-line-soft);\n  font-size: .77rem;\n}\n.mwi-virtual-options .mwi-virtual-tag { margin-inline-start: auto; }\n.mwi-virtual-flag { color: var(--mwi-text-faint); }\n.mwi-virtual-flag.is-on { color: var(--mwi-text-muted); font-weight: 500; }\n\n/* Read-only Virtual Native Preview */\n.mwi-virtual-native { container-type: inline-size; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_selectedLoadout__\"] { padding: 0; align-items: stretch; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_details__\"] { width: 100%; min-width: 0; margin: 0; }\n.mwi-virtual-native [class*=\"LoadoutsPanel_setup__\"] {\n  --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));\n  width: 100%;\n  min-width: 0;\n  box-sizing: border-box;\n  padding: .55rem .625rem .625rem;\n  gap: .55rem;\n  background: transparent;\n}\n.mwi-virtual-native [class*=\"LoadoutsPanel_playerModel__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_abilities__\"],\n.mwi-virtual-native [class*=\"LoadoutsPanel_consumables__\"] { gap: .25rem; }\n.mwi-virtual-slot { min-width: 0; width: fit-content; max-width: 100%; border-radius: 5px; }\n.mwi-virtual-slot [inert] { pointer-events: none; }\n/* Native item rules are more specific than the preview wrapper. Inventory is\n   irrelevant to a virtual loadout: hide counts and keep selected icons bright. */\n.mwi-virtual-native [class*=\"Item_count__\"] { display: none !important; }\n.mwi-virtual-native [class*=\"ConsumableSlot_consumableSlotContainer__\"] [class*=\"Item_empty__\"] [class*=\"Item_iconContainer__\"] { opacity: 1 !important; }\n.mwi-virtual-native [class*=\"Ability_level__\"],\n.mwi-virtual-native [class*=\"CombatTriggersSetting_combatTriggersSetting__\"] { display: none; }\n\n/* Virtual Share / Import Bars & Toast Banners */\n.mwi-virtual-drawer-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-virtual-drawer-title {\n  font-size: .83rem;\n  font-weight: 500;\n  color: var(--mwi-text);\n}\n.mwi-virtual-bar {\n  display: grid;\n  gap: .45rem;\n  margin-bottom: .7rem;\n  padding: .6rem .7rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 8px;\n}\n.mwi-virtual-split-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem;\n}\n.mwi-virtual-panel-notice {\n  margin: 0;\n}\n.mwi-virtual-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .4rem .6rem;\n  margin-bottom: .7rem;\n  padding: .45rem .65rem;\n  background: var(--mwi-surface);\n  border: 1px solid var(--mwi-line);\n  border-inline-start: 2px solid var(--mwi-warn);\n  border-radius: 7px;\n  color: var(--mwi-text);\n  font-size: .83rem;\n}\n.mwi-virtual-share textarea {\n  box-sizing: border-box;\n  width: 100%;\n  resize: vertical;\n  color: var(--mwi-text);\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line-strong);\n  border-radius: 6px;\n  padding: .45rem .55rem;\n  font: inherit;\n  font-size: .81rem;\n}\n\n/* Local-only Virtual Loadout Editor */\n.mwi-draft-editor {\n  margin-bottom: .8rem;\n  overflow: hidden;\n  width: 100%;\n  max-width: 840px;\n  box-sizing: border-box;\n  container: mwi-draft / inline-size;\n}\n.mwi-draft-editor fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }\n.mwi-draft-head { gap: .5rem; }\n.mwi-draft-head-left {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .45rem .6rem;\n  flex: 1 1 14rem;\n  min-width: 0;\n}\n.mwi-draft-title {\n  font-size: .9rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n  white-space: nowrap;\n}\n.mwi-draft-name-input {\n  flex: 1 1 11rem;\n  min-width: 0;\n}\n.mwi-draft-types-bar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .3rem .45rem;\n  padding: .42rem .625rem;\n  background: var(--mwi-drawer);\n  border-bottom: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-types {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 2px;\n  flex: 1 1 16rem;\n}\n.mwi-draft-types .mwi-virtual-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 12px;\n  min-height: 27px;\n  padding: 2px 7px;\n}\n.mwi-draft-types .mwi-draft-type-icon { width: 16px; height: 16px; }\n.mwi-draft-body {\n  display: grid;\n  gap: .65rem;\n  padding: .65rem;\n}\n.mwi-draft-layout {\n  display: grid;\n  grid-template-columns: minmax(0, 340px) minmax(240px, 1fr);\n  gap: .75rem;\n  align-items: start;\n}\n.mwi-draft-groups {\n  display: grid;\n  gap: .65rem;\n  min-width: 0;\n}\n.mwi-draft-group {\n  display: grid;\n  gap: .3rem;\n}\n.mwi-draft-group-label {\n  font-size: .76rem;\n  font-weight: 500;\n  color: var(--mwi-text-faint);\n}\n.mwi-draft-slots {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: .3rem;\n}\n.mwi-draft-gear { grid-template-rows: repeat(4, auto); }\n.mwi-draft-slot {\n  display: grid;\n  gap: .15rem;\n  min-width: 0;\n  aspect-ratio: 1;\n  align-content: start;\n  position: relative;\n  box-sizing: border-box;\n  overflow: hidden;\n  text-align: left;\n  padding: 3px;\n  color: var(--mwi-text);\n  background: rgba(255, 255, 255, 0.04);\n  border: 1px solid rgba(255, 255, 255, 0.11);\n  border-radius: 6px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 11px;\n  transition: background-color .14s var(--mwi-ease), border-color .14s var(--mwi-ease);\n}\n.mwi-draft-slot.is-empty {\n  background: rgba(0, 0, 0, 0.22);\n  border-color: var(--mwi-line-soft);\n}\n.mwi-draft-slot:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: var(--mwi-line-strong);\n}\n.mwi-draft-slot.is-active {\n  border-color: #7d95f5;\n  background: rgba(76, 99, 196, 0.24);\n}\n.mwi-draft-slot-head {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: .25rem;\n  min-width: 0;\n  position: relative;\n  z-index: 1;\n  pointer-events: none;\n}\n.mwi-draft-slot-head small {\n  font-size: 10px;\n  color: var(--mwi-text-faint);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.mwi-draft-slot-head b {\n  flex-shrink: 0;\n  font-size: 11.5px;\n  font-weight: 600;\n  color: var(--mwi-warn);\n  font-variant-numeric: tabular-nums;\n}\n.mwi-draft-slot-val {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  color: var(--mwi-text);\n  position: absolute;\n  inset: auto 2px 2px;\n  text-align: center;\n  line-height: 1.25;\n  background: rgba(16, 19, 28, 0.88);\n  border-radius: 3px;\n  pointer-events: none;\n}\n.mwi-draft-game-icon { display: block; width: 24px; height: 24px; flex: 0 0 auto; pointer-events: none; }\n.mwi-draft-slot .mwi-draft-slot-icon { position: absolute; width: 70%; height: 70%; inset: 15%; }\n.mwi-draft-slot:not(.is-empty) .mwi-draft-slot-head small { visibility: hidden; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head { justify-content: center; }\n.mwi-draft-slot.is-empty .mwi-draft-slot-head small { font-size: 11px; }\n.mwi-draft-slot.is-active .mwi-draft-slot-head small { color: var(--mwi-text); }\n.mwi-draft-slot.is-active .mwi-draft-slot-val { color: #ffffff; }\n\n.mwi-draft-picker {\n  display: grid;\n  gap: .45rem;\n  min-width: 0;\n  padding: .6rem .65rem;\n  background: var(--mwi-drawer);\n  border: 1px solid var(--mwi-line);\n  border-radius: 7px;\n  position: sticky;\n  top: .5rem;\n}\n.mwi-draft-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: .4rem;\n}\n.mwi-draft-picker-head strong {\n  font-size: .86rem;\n  font-weight: 600;\n  color: var(--mwi-text);\n}\n.mwi-draft-level-wrap {\n  display: grid;\n  gap: .35rem;\n}\n.mwi-draft-level {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-presets {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-preset {\n  min-width: 1.85rem;\n  min-height: 1.55rem;\n  padding: .12rem .34rem;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: .78rem;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-preset:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-preset.is-active {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-stepper {\n  display: inline-flex;\n  align-items: center;\n  gap: .2rem;\n  margin-inline-start: auto;\n}\n.mwi-draft-slider-row {\n  display: flex;\n  align-items: center;\n  gap: .45rem;\n}\n.mwi-virtual-panel input.mwi-draft-slider {\n  flex: 1 1 auto;\n  height: 4px;\n  min-height: 0;\n  padding: 0;\n  border: 0;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.12);\n  accent-color: #7d95f5;\n  cursor: pointer;\n}\n.mwi-draft-slider-max {\n  font-size: .73rem;\n  color: var(--mwi-text-faint);\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-draft-label { font-size: .79rem; color: var(--mwi-text-muted); white-space: nowrap; }\n.mwi-draft-level input[type=\"number\"],\n.mwi-draft-batch input {\n  width: 3.35rem;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Game-Native-Style Hover Detail Tooltip */\n.mwi-item-tooltip {\n  position: fixed;\n  z-index: 99999;\n  pointer-events: none;\n  min-width: 215px;\n  max-width: min(310px, calc(100vw - 24px));\n  padding: 9px 11px;\n  background: #141724;\n  color: #eef0f8;\n  border: 1px solid rgba(255, 255, 255, 0.15);\n  border-radius: 8px;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);\n  font-size: 12.5px;\n  line-height: 1.42;\n  text-align: start;\n}\n.mwi-item-tooltip[hidden] { display: none !important; }\n.mwi-item-tooltip-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.mwi-item-tooltip-icon {\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  display: block;\n}\n.mwi-item-tooltip-titlebox { min-width: 0; flex: 1 1 auto; }\n.mwi-item-tooltip-title {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.mwi-item-tooltip-title strong {\n  font-size: 13.5px;\n  font-weight: 600;\n  color: #ffffff;\n}\n.mwi-item-tooltip-enh {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #f2c46d;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sub {\n  font-size: 11.5px;\n  color: #8f96b3;\n}\n.mwi-item-tooltip-meta {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n  font-size: 11.5px;\n  color: #b4bcd8;\n  font-variant-numeric: tabular-nums;\n}\n.mwi-item-tooltip-sec {\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid rgba(255, 255, 255, 0.08);\n}\n.mwi-item-tooltip-heading {\n  font-size: 11px;\n  font-weight: 500;\n  color: #7d85a6;\n  margin-bottom: 3px;\n}\n.mwi-item-tooltip-rows {\n  display: grid;\n  gap: 2px;\n}\n.mwi-item-tooltip-row {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n.mwi-item-tooltip-key {\n  color: #a6aecb;\n  min-width: 0;\n}\n.mwi-item-tooltip-val {\n  color: #eef0f8;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n.mwi-item-tooltip-delta {\n  color: #f2c46d;\n  font-weight: 500;\n}\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-key,\n.mwi-item-tooltip-row.is-warn .mwi-item-tooltip-val {\n  color: #ec868e;\n}\n.mwi-item-tooltip-desc {\n  margin: 0;\n  font-size: 11.5px;\n  color: #9ba3bf;\n  overflow-wrap: anywhere;\n}\n.mwi-draft-candidates {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding: 3px;\n  background: var(--mwi-inset);\n  border: 1px solid var(--mwi-line);\n  border-radius: 6px;\n}\n.mwi-draft-candidate {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  width: 100%;\n  padding: .3rem .5rem;\n  min-height: 34px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--mwi-text-muted);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  cursor: pointer;\n  overflow-wrap: anywhere;\n  transition: background-color .12s var(--mwi-ease), color .12s ease;\n}\n.mwi-draft-candidate:hover:not(:disabled) {\n  background: var(--mwi-hover);\n  color: var(--mwi-text);\n}\n.mwi-draft-candidate.is-selected {\n  background: var(--mwi-accent);\n  color: #ffffff;\n}\n.mwi-draft-alert {\n  position: static;\n  inset: auto;\n  z-index: auto;\n  max-width: none;\n  padding: .42rem .625rem;\n  background: var(--mwi-warn-bg);\n  border: 1px solid var(--mwi-warn-line);\n  border-radius: 6px;\n  box-shadow: none;\n}\n.mwi-draft-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: .5rem;\n  padding-top: .55rem;\n  border-top: 1px solid var(--mwi-line-soft);\n}\n.mwi-draft-batch,\n.mwi-draft-batch label {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: .35rem;\n}\n.mwi-draft-editor :disabled { opacity: .45; cursor: not-allowed; }\n\n@media (max-width: 720px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 14rem; }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n}\n@container mwi-draft (max-width: 620px) {\n  .mwi-draft-layout { grid-template-columns: minmax(0, 1fr); }\n  .mwi-draft-groups { width: 100%; max-width: 340px; }\n  .mwi-draft-picker { position: static; }\n  .mwi-draft-candidates { max-height: 240px; }\n}\n@media (pointer: coarse) {\n  .mwi-overview-button,\n  .mwi-overview-seg-btn,\n  .mwi-overview-filter-tab,\n  .mwi-overview-fold,\n  .mwi-virtual-pill,\n  .mwi-draft-slot,\n  .mwi-draft-candidate { min-height: 2.5rem; }\n  .mwi-overview-options [class*=\"MuiFormControlLabel-root\"] { min-height: 2.5rem; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .mwi-overview-toolbar *,\n  [data-mwi-loadout-overview] *,\n  .mwi-virtual-panel * { transition: none !important; }\n}\n";
   const marker = "data-mwi-loadout-overview";
   const collapseKey = owner => `mwi-layu:loadout-overview:collapsed:v1:${owner}`;
   const installed = new WeakMap();
@@ -4199,11 +4419,12 @@
       details = element.querySelector('[class*="LoadoutsPanel_details__"]'),
       setup = element.querySelector('[class*="LoadoutsPanel_setup__"]');
     if (!sceneMount || !details || !setup || !element.getClientRects().length) return null;
-    const raw = app.Core.validate(props.characterLoadoutDict[id]);
+    const rawRef = props.characterLoadoutDict[id];
+    const raw = app.Core.validate(rawRef);
     if (raw.id !== id) throw Error("配装数据已变化，请重新打开这张卡片的子方案。");
     const owner = `${root.location?.origin || ""}|${characterId}`;
     return {
-      raw, owner, scope: `${owner}|${id}`, panel, details, setup, props, sceneMount,
+      raw, rawRef, controller, characterId, owner, scope: `${owner}|${id}`, panel, details, setup, props, sceneMount,
       overview: true,
       closeOverviewScenes: () => {
         if (!activeScene || activeScene.controller !== controller || activeScene.owner !== characterId || activeScene.id !== id) return;
@@ -4260,19 +4481,46 @@
     return runtime;
   }
 
-  function readRequirements(codec) {
-    const requirements = new Map();
+  let fallbackParsed = null, reqSourceItems = null, cachedRequirements = null;
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("storage", event => {
+      if (!event || event.key === null || event.key === "initClientData") {
+        fallbackParsed = null;
+        reqSourceItems = null;
+        cachedRequirements = null;
+      }
+    });
+  }
+
+  function getParsedClientData(codec) {
+    if (app.VirtualDraft?.readClientData) {
+      try { return app.VirtualDraft.readClientData(codec); } catch (_) { return null; }
+    }
+    if (fallbackParsed) return fallbackParsed;
     try {
       const raw = root.localStorage.getItem("initClientData");
-      if (!raw) return requirements;
+      if (!raw) return null;
       const text = raw.trimStart().startsWith("{") ? raw : codec?.decompressFromUTF16(raw);
-      if (!text) return requirements;
-      for (const [hrid, detail] of Object.entries(JSON.parse(text).itemDetailMap || {})) {
+      if (!text) return null;
+      fallbackParsed = JSON.parse(text);
+      return fallbackParsed;
+    } catch (_) { return null; }
+  }
+
+  function readRequirements(codec) {
+    const items = getParsedClientData(codec)?.itemDetailMap;
+    if (!items) return new Map();
+    if (items === reqSourceItems && cachedRequirements) return cachedRequirements;
+    const requirements = new Map();
+    try {
+      for (const [hrid, detail] of Object.entries(items)) {
         const levels = detail?.equipmentDetail?.levelRequirements;
         if (!Array.isArray(levels)) continue;
         const maximum = levels.reduce((max, entry) => Number.isSafeInteger(entry?.level) ? Math.max(max, entry.level) : max, 0);
         if (maximum) requirements.set(hrid, maximum);
       }
+      reqSourceItems = items;
+      cachedRequirements = requirements;
     } catch (_) { /* A missing cache must not stop the game's native editor. */ }
     return requirements;
   }
@@ -4358,10 +4606,12 @@
     };
   }
 
-  function createCountTracker() {
+  let sharedCountTracker = null;
+  function getCountTracker() {
+    if (sharedCountTracker) return sharedCountTracker;
     if (typeof app.Store?.counts !== "function") return null;
-    const cache = new Map(), watchers = new Map();
-    let activeOwner = "", loadingToken = 0;
+    const cache = new Map(), watchers = new Map(), pendingOwners = new Set();
+    let activeOwner = "", loadingToken = 0, flushQueued = false;
     const notifyOwner = ownerKey => {
       const counts = cache.get(ownerKey) || new Map();
       const group = watchers.get(ownerKey);
@@ -4371,7 +4621,7 @@
         for (const fn of fns) fn(count);
       }
     };
-    const refresh = ownerKey => {
+    const doRefresh = ownerKey => {
       if (!ownerKey) return;
       activeOwner = ownerKey;
       const token = ++loadingToken;
@@ -4381,9 +4631,23 @@
         notifyOwner(ownerKey);
       }).catch(() => { /* Badge counts are decorative; ignore storage read failures. */ });
     };
+    const scheduleRefresh = ownerKey => {
+      if (!ownerKey) return;
+      pendingOwners.add(ownerKey);
+      if (flushQueued) return;
+      flushQueued = true;
+      const flush = () => {
+        flushQueued = false;
+        const owners = [...pendingOwners];
+        pendingOwners.clear();
+        for (const owner of owners) doRefresh(owner);
+      };
+      if (typeof queueMicrotask === "function") queueMicrotask(flush);
+      else Promise.resolve().then(flush);
+    };
     app.Store.subscribe?.(scope => {
       const ownerKey = scope ? scope.slice(0, scope.lastIndexOf("|")) : activeOwner;
-      if (ownerKey && watchers.has(ownerKey)) refresh(ownerKey);
+      if (ownerKey && watchers.has(ownerKey)) scheduleRefresh(ownerKey);
     });
     if (typeof BroadcastChannel === "function") {
       try {
@@ -4391,11 +4655,11 @@
         ch.addEventListener("message", event => {
           const scope = event.data?.scope;
           const ownerKey = scope ? scope.slice(0, scope.lastIndexOf("|")) : activeOwner;
-          if (ownerKey && watchers.has(ownerKey)) refresh(ownerKey);
+          if (ownerKey && watchers.has(ownerKey)) scheduleRefresh(ownerKey);
         });
       } catch (_) { /* Ignore unavailable BroadcastChannel. */ }
     }
-    return {
+    sharedCountTracker = {
       get: (ownerKey, id) => cache.get(ownerKey)?.get(id) || 0,
       subscribe(ownerKey, id, fn) {
         const firstForOwner = !watchers.has(ownerKey);
@@ -4403,7 +4667,7 @@
         const group = watchers.get(ownerKey);
         if (!group.has(id)) group.set(id, new Set());
         group.get(id).add(fn);
-        if (firstForOwner || !cache.has(ownerKey)) refresh(ownerKey);
+        if (firstForOwner || !cache.has(ownerKey)) scheduleRefresh(ownerKey);
         return () => {
           group.get(id)?.delete(fn);
           if (!group.get(id)?.size) group.delete(id);
@@ -4411,6 +4675,7 @@
         };
       }
     };
+    return sharedCountTracker;
   }
 
   function makeCard(React, NativePanel, SceneCount) {
@@ -4444,6 +4709,23 @@
         this.state = { failed: false, notice: "" };
       }
       static getDerivedStateFromError() { return { failed: true }; }
+      shouldComponentUpdate(nextProps, nextState) {
+        if (this.state.failed !== nextState.failed || this.state.notice !== nextState.notice) return true;
+        if (this.props.id !== nextProps.id || this.props.name !== nextProps.name ||
+            this.props.overviewCollapsed !== nextProps.overviewCollapsed ||
+            this.props.countTracker !== nextProps.countTracker) return true;
+        const curNP = this.props.nativeProps, nextNP = nextProps.nativeProps;
+        if (curNP.overviewScenesOpen !== nextNP.overviewScenesOpen ||
+            curNP.overviewCanUpdateOptions !== nextNP.overviewCanUpdateOptions ||
+            curNP.overviewRequirements !== nextNP.overviewRequirements ||
+            curNP.characterInfo?.characterID !== nextNP.characterInfo?.characterID) return true;
+        if (nextProps.overviewCollapsed) return false;
+        return curNP.characterLoadoutDict?.[nextProps.id] !== nextNP.characterLoadoutDict?.[nextProps.id] ||
+          curNP.characterItemMap !== nextNP.characterItemMap ||
+          curNP.characterAbilityMap !== nextNP.characterAbilityMap ||
+          curNP.characterSkillMap !== nextNP.characterSkillMap ||
+          curNP.t !== nextNP.t;
+      }
       rememberCard = element => { this.element = element; };
       update(send, change) {
         if (!this.element) return;
@@ -4804,20 +5086,58 @@
     };
   }
 
+  const componentsByReact = new WeakMap();
+  function getComponents(React, NativePanel) {
+    let byReact = componentsByReact.get(React);
+    if (!byReact) {
+      byReact = {
+        SceneCount: makeSceneCount(React),
+        BatchImportPanel: app.LabyrinthBatch ? makeBatchImportPanel(React) : null,
+        panels: new WeakMap()
+      };
+      componentsByReact.set(React, byReact);
+    }
+    if (!byReact.BatchImportPanel && app.LabyrinthBatch) {
+      byReact.BatchImportPanel = makeBatchImportPanel(React);
+    }
+    let entry = byReact.panels.get(NativePanel);
+    if (!entry) {
+      const Preview = app.makeVirtualPreview?.(React, NativePanel);
+      entry = {
+        BatchImportPanel: byReact.BatchImportPanel,
+        VirtualPanel: app.makeVirtualPanel?.(React, Preview) || null,
+        Card: makeCard(React, NativePanel, byReact.SceneCount)
+      };
+      byReact.panels.set(NativePanel, entry);
+    }
+    return entry;
+  }
+
   function install(controller, panel, { React, codec, sprites }) {
     if (!(controller instanceof React.Component) || typeof controller.renderLoadout !== "function" ||
         typeof controller.renderMainView !== "function" || typeof controller.forceUpdate !== "function")
       throw Error("配装总览暂不兼容当前游戏组件，请更新脚本后刷新游戏。");
     const render = controller.render;
-    const SceneCount = makeSceneCount(React);
-    const countTracker = createCountTracker();
-    const VirtualPanel = app.makeVirtualPanel?.(React, app.makeVirtualPreview?.(React, controller.constructor));
-    const BatchImportPanel = app.LabyrinthBatch ? makeBatchImportPanel(React) : null;
-    const Card = makeCard(React, controller.constructor, SceneCount);
+    const countTracker = getCountTracker();
+    const { VirtualPanel, BatchImportPanel, Card } = getComponents(React, controller.constructor);
     const mounted = { panel, requirements: readRequirements(codec) };
+    let alive = true;
+    const safeForceUpdate = () => { if (alive) controller.forceUpdate(); };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
     let filterQuery = "", filterType = "all";
     let batchImportOpen = false, batchImportToken = 0, batchImportToast = "", batchImportToastTimer = null;
+    let cachedIconsDict = null, cachedNativeIcons = null;
+    const getCatalog = () => app.VirtualDraft.catalog(codec, sprites);
+    const originalUnmount = controller.componentWillUnmount;
+    controller.componentWillUnmount = function (...args) {
+      alive = false;
+      if (batchImportToastTimer) {
+        clearTimeout(batchImportToastTimer);
+        batchImportToastTimer = null;
+      }
+      if (activeScene?.controller === controller) activeScene = null;
+      return originalUnmount?.apply(this, args);
+    };
     const h = React.createElement;
 
     function changeCollapsed(owner, change) {
@@ -4937,7 +5257,7 @@
           key: "mwi-overview-toggle", type: "button",
           className: "mwi-overview-seg-btn" + (!showGrid ? " is-active" : ""),
           "aria-pressed": !showGrid,
-          onClick: () => switchView(!showGrid)
+          onClick: () => switchView(false)
         }, "原生列表"));
 
       const filterControls = showGrid && cards.length >= 2 && h("div", { key: "mwi-overview-filter", className: "mwi-overview-filter" },
@@ -5029,10 +5349,11 @@
           batchImportToast = parts.length ? `一键导入完成：${parts.join("，")}` : "所有勾选项已一致，无需更新";
           clearTimeout(batchImportToastTimer);
           batchImportToastTimer = setTimeout(() => {
+            batchImportToastTimer = null;
             batchImportToast = "";
-            controller.forceUpdate();
+            safeForceUpdate();
           }, 4200);
-          controller.forceUpdate();
+          safeForceUpdate();
         }
       });
 
@@ -5054,12 +5375,19 @@
       const mainChildren = children(React, main).flatMap(entry => !hasClass(entry, "characterLoadouts") ? [entry] : [toolbar,
         batchDrawer, batchToastNode, showGrid ? gridContent : entry].filter(Boolean));
       if (VirtualPanel) {
+        if (cachedIconsDict !== props.characterLoadoutDict || !cachedNativeIcons) {
+          cachedIconsDict = props.characterLoadoutDict;
+          cachedNativeIcons = Object.fromEntries(rows.map(row => [
+            props.characterLoadoutDict[row.props["data-loadout-id"]].actionTypeHrid || "",
+            children(React, row)[1]
+          ]));
+        }
         mainChildren.push(h(VirtualPanel, {
           key: "virtual-" + owner,
           owner,
           nativeProps: props,
-          getCatalog: () => app.VirtualDraft.catalog(codec, sprites),
-          nativeIcons: Object.fromEntries(rows.map(row => [props.characterLoadoutDict[row.props["data-loadout-id"]].actionTypeHrid || "", children(React, row)[1]]))
+          getCatalog,
+          nativeIcons: cachedNativeIcons
         }));
       }
       const updatedMain = React.cloneElement(main, null, mainChildren);
@@ -5105,6 +5433,7 @@
   }
 
   function start() {
+    if (document.getElementById("mwi-loadout-overview-style")) return;
     const style = document.createElement("style");
     style.id = "mwi-loadout-overview-style";
     style.textContent = css;
@@ -5113,16 +5442,8 @@
 
   function clientData() {
     try {
-      const game = gameRuntime();
-      if (app.VirtualDraft?.catalog) {
-        const cat = app.VirtualDraft.catalog(game?.codec, game?.sprites);
-        return { items: cat.items || null, abilities: cat.abilities || null, comparators: cat.comparators || null };
-      }
-      const raw = root.localStorage.getItem("initClientData");
-      if (!raw) return null;
-      const text = raw.trimStart().startsWith("{") ? raw : game?.codec?.decompressFromUTF16(raw);
-      if (!text) return null;
-      const parsed = JSON.parse(text);
+      const parsed = getParsedClientData(gameRuntime()?.codec);
+      if (!parsed) return null;
       return {
         items: parsed.itemDetailMap || null,
         abilities: parsed.abilityDetailMap || null,
@@ -5133,13 +5454,15 @@
   function itemDetails() {
     return clientData()?.items || null;
   }
+  function hasActiveScene() {
+    return Boolean(activeScene && showGrid);
+  }
 
-  app.Overview = Object.freeze({ start, sync, currentScene, itemDetails, clientData });
+  app.Overview = Object.freeze({ start, sync, currentScene, hasActiveScene, itemDetails, clientData });
 })(globalThis);
 
 // ---- planner-game-reader.js ----
 // Generated from the planning assistant's web/game-reader.js by scripts/sync-plugin-game-reader.mjs.
-/* eslint-disable no-unused-vars */
 (function () {
   "use strict";
   const userscriptPage = typeof unsafeWindow === "undefined" ? globalThis : unsafeWindow;
@@ -5162,6 +5485,55 @@
     }
     return result;
   }
+  var KNOWN_HRIDS = {},
+    UNIQUE_TO_BUFF = {};
+  for (const [u, k, base, step] of [
+    ["experience", "experience", 0.2, 0.005],
+    ["combat", "combat_drop_quantity", 0.2, 0.005],
+    ["gathering", "gathering_quantity", 0.2, 0.005],
+    ["production", "production_efficiency", 0.14, 0.003],
+    ["enhancing", "enhancing_speed", 0.2, 0.005]
+  ]) {
+    const hrid = (KNOWN_HRIDS[k] = "/community_buff_types/" + k);
+    UNIQUE_TO_BUFF["/buff_uniques/" + u + "_community_buff"] = { hrid, base, step };
+  }
+  var ALLOWED_SLOTS = new Set(
+    "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
+  );
+  var ks = new Set([...ALLOWED_SLOTS, "trinket"]);
+  var MONSTER_TAILS =
+    "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
+      ","
+    );
+  var upgradeFieldMap =
+    "damage:CombatDamage,attack_speed:AttackSpeed,cast_speed:CastSpeed,critical_rate:CriticalRate,experience:Experience"
+      .split(",")
+      .map((p) => {
+        const [k, f] = p.split(":");
+        return [k, "labyrinth" + f + "Level"];
+      });
+  var TIER_KEYS = "beginner,novice,adept,veteran,elite,champion".split(",");
+  var achTierSet = new Set(TIER_KEYS);
+  var achRe = /^\/buff_uniques\/achievement_(beginner|novice|adept|veteran|elite|champion)_/;
+  var shRe = /^\/guild_buffs\/([a-z0-9_]+)_(?:combat|skilling)$/;
+  var shaK = (() => {
+    const k = [];
+    for (let n = 2; k.length < 64; n++) {
+      let p = 1;
+      for (let d = 2; d * d <= n; d++)
+        if (n % d === 0) {
+          p = 0;
+          break;
+        }
+      if (p) k.push(Math.floor((Math.cbrt(n) % 1) * 4294967296));
+    }
+    return k;
+  })();
+  var mEnc = mEnc || null,
+    mFib = mFib || null,
+    mNod = mNod || null,
+    mPrf = mPrf || new Map();
+
   function plannerCharacterName(character) {
     return (
       [
@@ -5193,10 +5565,7 @@
     const host = String(location.hostname || "")
       .toLowerCase()
       .replace(/^www\./, "");
-    if (
-      location.protocol !== "https:" ||
-      !["milkywayidle.com", "milkywayidlecn.com", "test.milkywayidle.com", "test.milkywayidlecn.com"].includes(host)
-    )
+    if (location.protocol !== "https:" || !/^(?:test\.)?milkywayidle(?:cn)?\.com$/.test(host))
       throw Error(english ? "Open this bookmark on a Milky Way Idle game page." : "请在银河奶牛游戏页面读取。");
     const doc = pageWindow.document || document;
     const characterOf = (s) => s?.character ?? s?.characterDTO ?? s?.characterInfo;
@@ -5211,12 +5580,26 @@
         : null;
     };
     let state;
-    for (const node of doc.querySelectorAll('[class*="GamePage_gamePage"], [class^="GamePage"]')) {
-      for (let f of gameFibers(node)) {
-        for (let depth = 0; f && depth < 64; depth++, f = f.return) if ((state = valid(f))) break;
+    const cf = mFib?.deref?.();
+    if (cf && !(mNod?.deref?.()?.isConnected === true && (state = valid(cf)))) mFib = mNod = null;
+    const cache = (f, n) => {
+      if (typeof WeakRef < "u" && n?.isConnected === true) {
+        mFib = new WeakRef(f);
+        mNod = new WeakRef(n);
+      }
+    };
+    if (!state) {
+      for (const node of doc.querySelectorAll('[class*="GamePage_gamePage"], [class^="GamePage"]')) {
+        for (let f of gameFibers(node)) {
+          for (let depth = 0; f && depth < 64; depth++, f = f.return)
+            if ((state = valid(f))) {
+              cache(f, node);
+              break;
+            }
+          if (state) break;
+        }
         if (state) break;
       }
-      if (state) break;
     }
     for (const game of state ? [] : [pageWindow.mwiHelper?.game, pageWindow.mwi?.game]) {
       state = valid({ stateNode: { state: game?.state ?? game } });
@@ -5229,17 +5612,23 @@
       const queue = [
         ...gameFibers(root),
         rawRoot?._reactRootContainer,
-        rawRoot?._reactRootContainer?._internalRoot,
-        ...Array.from(doc.querySelectorAll("div"), (el) => (el?.wrappedJSObject || el)?._reactRootContainer).filter(
-          Boolean
-        )
-      ];
-      while (queue.length && seen.size < 50000) {
-        const f = queue.pop();
+        rawRoot?._reactRootContainer?._internalRoot
+      ].filter(Boolean);
+      if (!queue.length && doc.querySelectorAll) {
+        for (const el of doc.querySelectorAll("div")) {
+          const c = (el?.wrappedJSObject || el)?._reactRootContainer;
+          if (c) queue.push(c);
+        }
+      }
+      for (let i = 0; i < queue.length && seen.size < 50000; i++) {
+        const f = queue[i];
         if (!f || seen.has(f)) continue;
         seen.add(f);
-        if ((state = valid(f))) break;
-        queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
+        if ((state = valid(f))) {
+          cache(f, root);
+          break;
+        }
+        for (const n of [f.child, f.sibling, f.current, f.stateNode?.current]) if (n) queue.push(n);
       }
     }
     if (!state)
@@ -5274,20 +5663,6 @@
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
       return null;
-    };
-    const KNOWN_HRIDS = {
-      experience: "/community_buff_types/experience",
-      combat_drop_quantity: "/community_buff_types/combat_drop_quantity",
-      gathering_quantity: "/community_buff_types/gathering_quantity",
-      production_efficiency: "/community_buff_types/production_efficiency",
-      enhancing_speed: "/community_buff_types/enhancing_speed"
-    };
-    const UNIQUE_TO_BUFF = {
-      "/buff_uniques/experience_community_buff": { hrid: KNOWN_HRIDS.experience, base: 0.2, step: 0.005 },
-      "/buff_uniques/combat_community_buff": { hrid: KNOWN_HRIDS.combat_drop_quantity, base: 0.2, step: 0.005 },
-      "/buff_uniques/gathering_community_buff": { hrid: KNOWN_HRIDS.gathering_quantity, base: 0.2, step: 0.005 },
-      "/buff_uniques/production_community_buff": { hrid: KNOWN_HRIDS.production_efficiency, base: 0.14, step: 0.003 },
-      "/buff_uniques/enhancing_community_buff": { hrid: KNOWN_HRIDS.enhancing_speed, base: 0.2, step: 0.005 }
     };
     const byHrid = new Map();
     const record = (rawHrid, level, expireTime = null) => {
@@ -5325,7 +5700,8 @@
       }
     }
 
-    const actMap = state?.communityActionTypeBuffsMap || state?.communityActionTypeBuffs;
+    const actMap =
+      state?.communityActionTypeBuffsDict || state?.communityActionTypeBuffsMap || state?.communityActionTypeBuffs;
     if (actMap) {
       for (const [, list] of gameEntries(actMap, true)) {
         for (const b of Array.isArray(list) ? list : []) {
@@ -5346,13 +5722,11 @@
     }
 
     let mooPass = null;
-    const mpMap = state?.mooPassActionTypeBuffsMap || state?.mooPassBuffsMap;
-    if (mpMap != null) {
-      const vals = gameEntries(mpMap, true).map(([, v]) => v);
-      mooPass = vals.some((list) => Array.isArray(list) && list.length > 0);
-    }
+    const mpMap = state?.mooPassActionTypeBuffsDict || state?.mooPassActionTypeBuffsMap || state?.mooPassBuffsMap;
+    if (mpMap != null) mooPass = gameEntries(mpMap, true).some(([, v]) => Array.isArray(v) && v.length > 0);
+    if (mooPass === null && Array.isArray(state?.mooPassBuffs)) mooPass = state.mooPassBuffs.length > 0;
     if (mooPass === null) {
-      for (const src of [state, character, state?.user, state?.account]) {
+      for (const src of [state, state?.characterInfo, character, state?.user, state?.account]) {
         const exp = src?.mooPassExpireTime || src?.mooPassExpiresAt;
         if (typeof exp === "string" && exp) {
           const ts = Date.parse(exp);
@@ -5367,15 +5741,14 @@
       }
     }
 
-    if (
-      (byHrid.size === 0 || mooPass === null) &&
-      typeof document !== "undefined" &&
-      typeof document.querySelectorAll === "function"
-    ) {
-      const icons = document.querySelectorAll("svg use[href], svg use[xlink\\:href]") || [];
+    const doc = pageWindow.document || (typeof document < "u" ? document : null);
+    if ((byHrid.size === 0 || mooPass === null) && doc?.querySelectorAll) {
+      const icons =
+        doc.querySelectorAll('[class*="Header_"] svg use,[class*="Buff"] svg use,[class*="buff"] svg use') || [];
       for (const useEl of icons) {
         if (typeof useEl?.getAttribute !== "function") continue;
         const href = String(useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "");
+        if (!href) continue;
         const container =
           (typeof useEl.closest === "function" &&
             useEl.closest('[class*="Buff"], [class*="buff"], [class*="Header_"]')) ||
@@ -5501,9 +5874,6 @@
     if (!source || typeof source !== "object") return undefined;
     const ca = "/action_types/combat";
     const lv = new Map((abilities || []).map((r) => [r.abilityHrid, r.level]));
-    const ks = new Set(
-      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm,trinket".split(",")
-    );
     const best = new Map();
     for (const { itemHrid: h, itemLocationHrid: l, enhancementLevel: e, count: c } of items) {
       if (c > 0 && !String(l).includes("market")) best.set(h, Math.max(best.get(h) || 0, e || 0));
@@ -5520,7 +5890,7 @@
     const rr = gameEntries(source),
       doc = pageWindow.document || document,
       da = "data-loadout-id";
-    const dm = !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
+    const dm = rr.length > 1 && !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
     if (dm)
       for (const el of doc.querySelectorAll("[" + da + "]")) {
         const i = +(el.getAttribute?.(da) ?? el.dataset?.loadoutId);
@@ -5589,13 +5959,6 @@
   }
 
   function extractLabyrinthProfile(state, character, items, abilities) {
-    const MONSTER_TAILS =
-      "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
-        ","
-      );
-    const ALLOWED_SLOTS = new Set(
-      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
-    );
     const num = (v) => {
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
@@ -5626,13 +5989,6 @@
       critical_rate: 0,
       experience: 0
     };
-    const upgradeFieldMap = [
-      ["damage", "labyrinthCombatDamageLevel"],
-      ["attack_speed", "labyrinthAttackSpeedLevel"],
-      ["cast_speed", "labyrinthCastSpeedLevel"],
-      ["critical_rate", "labyrinthCriticalRateLevel"],
-      ["experience", "labyrinthExperienceLevel"]
-    ];
     for (const [key, field] of upgradeFieldMap) {
       const val = clampUpgrade(info?.[field] ?? character?.[field]);
       if (val !== null) {
@@ -5663,7 +6019,7 @@
     let coffeeCrate = "";
     let foodCrate = "";
     let cratesDetected = false;
-    if (!runActive && hasSettingCrates) {
+    if (hasSettingCrates && (!runActive || !hasLabCrates)) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
       cratesDetected = true;
@@ -5673,18 +6029,13 @@
       foodCrate = String(lab.foodCrateItemHrid || "");
       cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
-    } else if (hasSettingCrates) {
-      coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
-      foodCrate = String(setting.labyrinthFoodCrateHrid || "");
-      cratesDetected = true;
-      detected = true;
     }
     const crates = { coffee: coffeeCrate, food: foodCrate };
 
     const maxEnhByItem = new Map();
     for (const it of Array.isArray(items) ? items : []) {
-      if (!it?.itemHrid || !(Number(it.count) > 0)) continue;
-      const enh = Math.max(0, Math.floor(Number(it.enhancementLevel || 0)));
+      if (!it?.itemHrid || !(Number(it.count) > 0) || String(it.itemLocationHrid || "").includes("market")) continue;
+      const enh = Math.max(0, Math.min(20, Math.floor(Number(it.enhancementLevel || 0))));
       const prev = maxEnhByItem.get(it.itemHrid);
       if (prev === undefined || enh > prev) maxEnhByItem.set(it.itemHrid, enh);
     }
@@ -5719,6 +6070,7 @@
     const skipThresholds = {};
 
     if (setting) {
+      let curAb = null;
       for (const tail of MONSTER_TAILS) {
         const monsterHrid = "/monsters/" + tail;
         const suffix = toPascal(tail);
@@ -5741,6 +6093,7 @@
         detected = true;
         if (!rawLoadout) continue;
         const equipment = {};
+        let th = false;
         for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
           const parsed = parseGameWearable(rawRef);
           if (!parsed || typeof parsed.itemHrid !== "string" || !parsed.itemHrid) continue;
@@ -5749,23 +6102,35 @@
             .replace(/^\/item_locations\//, "")
             .replace(/^\/equipment_types\//, "");
           const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
-          if (!ALLOWED_SLOTS.has(slot)) continue;
+          if (!ALLOWED_SLOTS.has(slot) || (slot === "weapon" && th)) continue;
           const enh = rawLoadout.useExactEnhancement
             ? parsed.enhancementLevel
             : (maxEnhByItem.get(parsed.itemHrid) ?? parsed.enhancementLevel);
-          equipment[slot] = { itemHrid: parsed.itemHrid, enhancementLevel: Math.max(0, Math.floor(enh)) };
+          equipment[slot] = { itemHrid: parsed.itemHrid, enhancementLevel: Math.max(0, Math.min(20, Math.floor(enh))) };
+          if (rawSlot === "two_hand") th = true;
         }
-        const abMap = rawLoadout.abilityMap || {};
+        if (th) delete equipment.off_hand;
+        const rawAbMap = rawLoadout.abilityMap || {};
+        const useCurrentAbilities = rawLoadout.actionTypeHrid === "" && gameEntries(rawAbMap, true).length === 0;
+        if (useCurrentAbilities && !curAb) {
+          curAb = {};
+          const rawCur = state?.characterAbilityMap ?? state?.characterAbilityDict ?? state?.characterAbilities;
+          for (const [, v] of gameEntries(rawCur, true)) {
+            const sn = Number(v?.slotNumber || 0);
+            if (sn >= 1 && sn <= 5 && v?.abilityHrid) curAb[sn] = String(v.abilityHrid);
+          }
+        }
+        const abMap = useCurrentAbilities ? curAb : rawAbMap;
         const abList = [];
         for (let slot = 1; slot <= 5; slot += 1) {
-          const abHrid = String(abMap[slot] || abMap[String(slot)] || "");
+          const abHrid = String(gameEntry(abMap, slot) || "");
           if (!abHrid) {
             abList.push({ abilityHrid: "", level: 1 });
           } else {
             abList.push({ abilityHrid: abHrid, level: abilityLevelByHrid.get(abHrid) || 1 });
           }
         }
-        const rawTrigMap = rawLoadout.abilityCombatTriggersMap;
+        const rawTrigMap = useCurrentAbilities ? null : rawLoadout.abilityCombatTriggersMap;
         const rawTrigEntries = gameEntries(rawTrigMap, true);
         const triggerMap = {};
         if (rawTrigEntries.length > 0) {
@@ -5811,7 +6176,6 @@
   }
 
   function extractCharacterAchievements(state, character) {
-    const TIER_KEYS = ["beginner", "novice", "adept", "veteran", "elite", "champion"];
     const achievements = {};
     const achievementTiers = {};
     let foundAnySource = false;
@@ -5824,6 +6188,8 @@
       state?.achievementMap,
       character?.achievements
     ];
+    const isDone = (o) =>
+      o?.isCompleted === true || o?.completed === true || Boolean(o?.completedTime || o?.completedAt);
     for (const src of sources) {
       if (!src) continue;
       foundAnySource = true;
@@ -5833,9 +6199,7 @@
             achievements[item] = true;
           } else if (item && typeof item === "object") {
             const hrid = String(item.achievementHrid || item.hrid || "");
-            const done =
-              item.isCompleted === true || item.completed === true || Boolean(item.completedTime || item.completedAt);
-            if (hrid.startsWith("/achievements/") && done) achievements[hrid] = true;
+            if (hrid.startsWith("/achievements/") && isDone(item)) achievements[hrid] = true;
           }
         }
       } else {
@@ -5844,8 +6208,7 @@
             if (String(k).startsWith("/achievements/")) achievements[String(k)] = true;
           } else if (v && typeof v === "object") {
             const hrid = String(v.achievementHrid || v.hrid || k || "");
-            const done = v.isCompleted === true || v.completed === true || Boolean(v.completedTime || v.completedAt);
-            if (hrid.startsWith("/achievements/") && done) achievements[hrid] = true;
+            if (hrid.startsWith("/achievements/") && isDone(v)) achievements[hrid] = true;
           }
         }
       }
@@ -5858,7 +6221,7 @@
       for (const [, list] of gameEntries(buffMap, true)) {
         for (const b of Array.isArray(list) ? list : []) {
           const u = String(b?.uniqueHrid || "");
-          const m = u.match(/^\/buff_uniques\/achievement_(beginner|novice|adept|veteran|elite|champion)_/);
+          const m = achRe.exec(u);
           if (m) achievementTiers[m[1]] = true;
         }
       }
@@ -5872,7 +6235,7 @@
         const tail = String(v?.achievementTierHrid || v?.tierHrid || k || "")
           .replace(/^\/achievement_tiers\//, "")
           .toLowerCase();
-        if (!TIER_KEYS.includes(tail)) continue;
+        if (!achTierSet.has(tail)) continue;
         if (v === true || v === 1 || v?.isCompleted === true || v?.completed === true || v?.enabled === true) {
           achievementTiers[tail] = true;
         }
@@ -5891,23 +6254,14 @@
   function mwiSha256Hex(input) {
     const str = String(input ?? "");
     let bytes;
-    if (typeof TextEncoder === "function") {
-      bytes = new TextEncoder().encode(str);
+    if (typeof TextEncoder < "u") {
+      bytes = (mEnc || (mEnc = new TextEncoder())).encode(str);
     } else {
       const utf8 = unescape(encodeURIComponent(str));
       bytes = new Uint8Array(utf8.length);
       for (let i = 0; i < utf8.length; i++) bytes[i] = utf8.charCodeAt(i);
     }
-    const K = [
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-      0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-      0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-      0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-      0xc67178f2
-    ];
+    const K = shaK;
     let h0 = 0x6a09e667,
       h1 = 0xbb67ae85,
       h2 = 0x3c6ef372,
@@ -5986,7 +6340,13 @@
     }
     const env = host.startsWith("test.") ? "test" : "live";
     const scope = account ? "account-proof-v1|" + env : "owner-proof-v1|" + env + "|" + charId;
-    return "v1:" + mwiSha256Hex("mwi-" + scope + "|" + userId + "|" + userCreatedAt);
+    const ck = scope + "|" + userId + "|" + userCreatedAt,
+      hit = mPrf.get(ck);
+    if (hit) return hit;
+    const p = "v1:" + mwiSha256Hex("mwi-" + ck);
+    if (mPrf.size >= 32) mPrf.delete(mPrf.keys().next().value);
+    mPrf.set(ck, p);
+    return p;
   }
 
   function capturePlannerCharacter(lang, game = findMwiGameState(lang)) {
@@ -6007,18 +6367,9 @@
     }
     let buffs;
     for (const source of [state, character, state.guild]) {
-      for (const k of [
-        "characterGuildBuffMap",
-        "characterGuildBuffDict",
-        "characterGuildBuffs",
-        "characterGuildBuffLevelMap",
-        "characterGuildBuffLevelDict",
-        "guildBuffLevelMap",
-        "guildBuffLevelDict",
-        "guildBuffLevels",
-        "guildBuffMap",
-        "guildBuffDict"
-      ])
+      for (const k of "characterGuildBuffMap,characterGuildBuffDict,characterGuildBuffs,characterGuildBuffLevelMap,characterGuildBuffLevelDict,guildBuffLevelMap,guildBuffLevelDict,guildBuffLevels,guildBuffMap,guildBuffDict".split(
+        ","
+      ))
         if (source?.[k] != null) {
           buffs = source[k];
           break;
@@ -6084,6 +6435,8 @@
       cleanedGameMode === "standard" || cleanedGameMode === "ironcow" || cleanedGameMode === "legacy_ironcow"
         ? cleanedGameMode
         : null;
+    const gb = state.guildBuildingLevelDict ?? state.guildBuildingLevelMap,
+      hasGb = hasGameEntries(gb);
     return {
       schema: "mwi-planner-character-v1",
       server: "api." + host,
@@ -6102,7 +6455,15 @@
       ...(currentCombat ? { currentCombat } : {}),
       abilities,
       rooms: levels(state.characterHouseRoomDict ?? state.characterHouseRoomMap, "houseRoomHrid"),
-      shrines: levels(buffs ?? ([null, 0].includes(character.guildId) ? [] : null), "guildBuffHrid"),
+      shrines: [null, 0].includes(character.guildId)
+        ? []
+        : (levels(buffs ?? null, "guildBuffHrid")?.map((r) => {
+            const m = hasGb && shRe.exec(r.guildBuffHrid || "");
+            if (!m) return r;
+            const rc = gameEntry(gb, "/guild_shrines/" + m[1]);
+            const cap = number(typeof rc === "object" && rc !== null ? (rc.level ?? rc.currentLevel) : rc);
+            return { ...r, level: Math.min(r.level || 0, Math.max(0, Math.floor(cap ?? 0))) };
+          }) ?? null),
       ...(ach ? { achievements: ach.achievements, achievementTiers: ach.achievementTiers } : {}),
       communityBuffs: extractLiveCommunityBuffs(state, character),
       ...(labyrinth ? { labyrinth } : {})
@@ -6290,7 +6651,15 @@
     const worn = Object.fromEntries(items.map((i) => [i.itemLocationHrid, i]));
     const equipment =
       extractGameLoadouts(
-        { 1: { name: "1", actionTypeHrid: "/action_types/combat", wearableMap: worn, useExactEnhancement: true } },
+        {
+          1: {
+            name: "1",
+            ordinal: 0,
+            actionTypeHrid: "/action_types/combat",
+            wearableMap: worn,
+            useExactEnhancement: true
+          }
+        },
         [],
         []
       )?.[0]?.equipment || {};
@@ -6420,101 +6789,6 @@
     return { ...meta, player };
   }
 
-  function findMwiAccountState(host = location.hostname) {
-    const cleanHost = String(host || location.hostname || "")
-      .toLowerCase()
-      .replace(/^www\./, "");
-    const root = (pageWindow.document || document).getElementById("root");
-    const start =
-      root && Object.keys(root).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
-    const queue = start ? [root[start]] : [];
-    const seen = new Set();
-    let user = null;
-    let characters = null;
-    const pickUser = (obj) => {
-      const u = obj?.user;
-      if (
-        u &&
-        typeof u === "object" &&
-        Number.isSafeInteger(Number(u.id)) &&
-        Number(u.id) > 0 &&
-        typeof u.createdAt === "string" &&
-        u.createdAt.trim()
-      )
-        return u;
-      return null;
-    };
-    const pickChars = (obj) => {
-      for (const key of ["characters", "characterList", "accountCharacters"]) {
-        const list = obj?.[key];
-        if (!Array.isArray(list) || !list.length) continue;
-        const valid = list.filter(
-          (c) => c && typeof c === "object" && Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0
-        );
-        if (valid.length) return valid;
-      }
-      return null;
-    };
-    while (queue.length && seen.size < 2500 && (!user || !characters)) {
-      const f = queue.pop();
-      if (!f || seen.has(f)) continue;
-      seen.add(f);
-      for (const bag of [f.stateNode?.state, f.stateNode?.props, f.memoizedProps, f.memoizedState]) {
-        if (!bag || typeof bag !== "object") continue;
-        if (!user) user = pickUser(bag);
-        if (!characters) characters = pickChars(bag);
-        if (bag.memoizedState && typeof bag.memoizedState === "object") {
-          if (!user) user = pickUser(bag.memoizedState);
-          if (!characters) characters = pickChars(bag.memoizedState);
-        }
-      }
-      queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
-    }
-    return user ? { host: cleanHost, user, characters } : null;
-  }
-
-  // Observe /characterSelect (or /v1/characters) to bind all characters on the same account.
-  async function plannerCharacterSelectProofs(host = location.hostname, fetchCharacters = globalThis.fetch) {
-    const account = findMwiAccountState(host);
-    if (!account?.user?.createdAt) return null;
-    const userId = Number(account.user.id);
-    let chars = Array.isArray(account.characters) ? account.characters : [];
-    if (!chars.length && fetchCharacters) {
-      const test = account.host.startsWith("test.");
-      const domain = account.host.replace(/^test\./, "");
-      const response = await fetchCharacters("https://" + (test ? "api-test." : "api.") + domain + "/v1/characters", {
-        credentials: "include"
-      });
-      if (response.ok) {
-        const body = await response.json();
-        if (Array.isArray(body?.characters)) chars = body.characters;
-      }
-    }
-    const valid = chars
-      .filter((c) => {
-        const id = Number(c?.id);
-        const uid = c?.userID ?? c?.userId;
-        return Number.isSafeInteger(id) && id > 0 && (!uid || Number(uid) === userId);
-      })
-      .slice(0, 4);
-    if (!valid.length) return null;
-    const state = { user: account.user };
-    const accountProof = computeOwnerProof(account.host, state, { id: Number(valid[0].id), userID: userId }, true);
-    if (!accountProof) return null;
-    const proofs = Object.fromEntries(
-      valid
-        .map((c) => [Number(c.id), computeOwnerProof(account.host, state, { id: Number(c.id), userID: userId })])
-        .filter(([, proof]) => Boolean(proof))
-    );
-    if (!Object.keys(proofs).length) return null;
-    return {
-      accountProof,
-      proofs,
-      env: account.host.startsWith("test.") ? "test" : "live",
-      characterIds: Object.keys(proofs).map(Number)
-    };
-  }
-
   // Only the game's own character-selection endpoint is used for legacy account verification.
   async function plannerSiblingProofs(game, fetchCharacters = globalThis.fetch) {
     if (!fetchCharacters || !game.state.user?.createdAt) return {};
@@ -6532,332 +6806,6 @@
         .filter((c) => Number.isSafeInteger(c.id) && c.id > 0)
         .map((c) => [c.id, computeOwnerProof(game.host, game.state, { ...game.character, id: c.id })])
     );
-  }
-
-  const PLANNER_COMBAT_ACTION_RE = /^\/actions\/combat\/[a-z0-9_]+$/;
-  const PLANNER_COMBAT_SLOTS = new Set([
-    "head",
-    "body",
-    "legs",
-    "feet",
-    "hands",
-    "weapon",
-    "off_hand",
-    "pouch",
-    "back",
-    "neck",
-    "earrings",
-    "ring",
-    "charm",
-    "trinket"
-  ]);
-  const PLANNER_COMBAT_SKILLS = new Set(["stamina", "intelligence", "attack", "melee", "defense", "ranged", "magic"]);
-
-  function plannerNormalizeTier(raw) {
-    if (raw == null || raw === "") return null;
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 0 && n <= 5 ? n : null;
-  }
-
-  function plannerExtractBattleUnits(players) {
-    const list = Array.isArray(players) ? players : gameEntries(players).map(([, v]) => v);
-    const out = [];
-    for (const unit of list) {
-      if (!unit || typeof unit !== "object") continue;
-      const cid = Number(unit.character?.id ?? unit.characterId ?? unit.characterID ?? unit.id);
-      const name = plannerCharacterName(unit.character || unit);
-      if (!(Number.isSafeInteger(cid) && cid > 0) && !name) continue;
-      const maxHp = Math.floor(Number(unit.maxHitpoints ?? unit.combatDetails?.maxHitpoints));
-      const maxMp = Math.floor(Number(unit.maxManapoints ?? unit.combatDetails?.maxManapoints));
-      const combatLevel = Math.floor(Number(unit.combatDetails?.combatStats?.combatLevel ?? unit.combatLevel));
-      const rawAbilities = Array.isArray(unit.combatAbilities) ? unit.combatAbilities : unit.abilities;
-      const abilities = Array.isArray(rawAbilities)
-        ? rawAbilities
-            .map((a) => {
-              const hrid = typeof a === "string" ? a : a?.abilityHrid;
-              if (typeof hrid !== "string" || !hrid.startsWith("/abilities/")) return null;
-              const lv = Math.floor(Number(a?.level));
-              return Number.isFinite(lv) && lv > 0 ? { abilityHrid: hrid, level: lv } : { abilityHrid: hrid };
-            })
-            .filter(Boolean)
-            .slice(0, 5)
-        : [];
-      out.push({
-        ...(Number.isSafeInteger(cid) && cid > 0 ? { characterId: cid } : {}),
-        ...(name ? { name } : {}),
-        ...(Number.isFinite(maxHp) && maxHp > 0 ? { maxHitpoints: maxHp } : {}),
-        ...(Number.isFinite(maxMp) && maxMp > 0 ? { maxManapoints: maxMp } : {}),
-        ...(Number.isFinite(combatLevel) && combatLevel > 0 ? { combatLevel } : {}),
-        ...(abilities.length ? { abilities } : {})
-      });
-    }
-    return out;
-  }
-
-  function plannerActiveCombatAction(game, recentActions) {
-    const sources = [
-      game?.state?.characterActions,
-      recentActions,
-      game?.state?.currentActions,
-      game?.state?.currentAction ? [game.state.currentAction] : null
-    ];
-    for (const src of sources) {
-      const rows = Array.isArray(src) ? src : gameEntries(src).map(([, v]) => v);
-      const active = rows.find((row) => row && typeof row === "object" && row.isDone !== true);
-      if (!active) continue;
-      const actionHrid = typeof active.actionHrid === "string" ? active.actionHrid : "";
-      if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid)) return null;
-      const difficultyTier = plannerNormalizeTier(active.difficultyTier ?? active.tier);
-      const partyId = Number(active.partyId ?? active.partyID ?? 0);
-      return {
-        actionHrid,
-        difficultyTier,
-        partyId: Number.isSafeInteger(partyId) && partyId > 0 ? partyId : 0
-      };
-    }
-    return null;
-  }
-
-  // Only returns a result when the player has genuinely started combat (never idle or draft party lobby).
-  function plannerActiveCombat(game, { battleEvent = null, recentActions = null, partyInfo = undefined } = {}) {
-    if (!game?.character?.id) return null;
-    const ownerId = Number(game.character.id);
-    const ownerName = plannerCharacterName(game.character);
-    const info = partyInfo !== undefined ? partyInfo : plannerPartyInfo(game);
-    const party = info ? plannerCurrentParty(game, info) : { id: 0, members: [] };
-    const activeAction = plannerActiveCombatAction(game, recentActions);
-    const isBattleMsg = battleEvent?.type === "new_battle";
-    const battleAction = isBattleMsg
-      ? [battleEvent?.actionHrid, battleEvent?.combatActionHrid, battleEvent?.zoneHrid].find(
-          (v) => typeof v === "string" && PLANNER_COMBAT_ACTION_RE.test(v)
-        )
-      : undefined;
-    const battleMatchesAction = !activeAction || !battleAction || battleAction === activeAction.actionHrid;
-    const battleUnits = isBattleMsg && battleMatchesAction ? plannerExtractBattleUnits(battleEvent.players) : [];
-    const ownerInBattle =
-      isBattleMsg &&
-      battleMatchesAction &&
-      (!battleUnits.length ||
-        battleUnits.some((u) => (u.characterId && u.characterId === ownerId) || (ownerName && u.name === ownerName)));
-    if (!activeAction && !ownerInBattle) return null;
-
-    const partyStatus = String(info?.party?.status || info?.party?.partyStatus || "").toLowerCase();
-    const partyInCombat = Boolean(
-      party.id > 0 &&
-      (activeAction?.partyId === party.id ||
-        (activeAction &&
-          !activeAction.partyId &&
-          party.actionHrid &&
-          party.actionHrid === activeAction.actionHrid &&
-          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))) ||
-        (ownerInBattle &&
-          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))))
-    );
-
-    const actionHrid = activeAction?.actionHrid || battleAction || (partyInCombat ? party.actionHrid : "");
-    if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid || "")) return null;
-
-    const difficultyTier =
-      activeAction?.difficultyTier ??
-      (battleMatchesAction ? plannerNormalizeTier(battleEvent?.difficultyTier ?? battleEvent?.tier) : null) ??
-      (partyInCombat ? plannerNormalizeTier(party.difficultyTier) : null) ??
-      0;
-
-    return {
-      roomType: partyInCombat || battleUnits.length > 1 ? "party" : "solo",
-      partyId: partyInCombat ? party.id : activeAction?.partyId || 0,
-      actionHrid,
-      difficultyTier,
-      trigger: ownerInBattle ? "new_battle" : "active_action",
-      battleUnits
-    };
-  }
-
-  function plannerExtractWornEquipmentFromSnapshot(snap) {
-    const eq = {};
-    let twoHand = false;
-    for (const row of Array.isArray(snap?.items) ? snap.items : []) {
-      const loc = String(row?.itemLocationHrid || "");
-      if (!loc.startsWith("/item_locations/") || loc === "/item_locations/inventory" || loc.includes("market"))
-        continue;
-      const rawSlot = loc.slice("/item_locations/".length);
-      const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
-      if (!PLANNER_COMBAT_SLOTS.has(slot)) continue;
-      if (!isGameItemHrid(row.itemHrid) || !(Number(row.count) > 0)) continue;
-      if (rawSlot === "two_hand") twoHand = true;
-      eq[slot] = {
-        itemHrid: row.itemHrid,
-        enhancementLevel: Math.max(0, Math.min(20, Math.floor(Number(row.enhancementLevel) || 0)))
-      };
-    }
-    if (twoHand) delete eq.off_hand;
-    return eq;
-  }
-
-  function plannerCanonicalObject(obj) {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
-    const out = {};
-    for (const key of Object.keys(obj).sort()) out[key] = plannerCanonicalObject(obj[key]);
-    return out;
-  }
-
-  function plannerCombatRoomRecord(game, snap, partyRecord, activeCombat, now = Date.now()) {
-    if (!snap || !activeCombat || !PLANNER_COMBAT_ACTION_RE.test(activeCombat.actionHrid || "")) return null;
-    const env = /test[.-]/.test(String(snap.server || game?.host || "")) ? "test" : "live";
-    const characterId = Number(snap.characterId);
-    if (!Number.isSafeInteger(characterId) || characterId <= 0) return null;
-    const ownerKey = env + ":" + characterId;
-
-    const levels = {};
-    for (const row of Array.isArray(snap.skills) ? snap.skills : []) {
-      const sk = String(row?.id || "")
-        .split("/")
-        .pop();
-      const lv = Math.floor(Number(row?.level));
-      if (PLANNER_COMBAT_SKILLS.has(sk) && Number.isFinite(lv) && lv > 0) levels[sk] = lv;
-    }
-    if (!Object.keys(levels).length) return null;
-
-    const abilityLevels = {};
-    for (const row of Array.isArray(snap.abilities) ? snap.abilities : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.abilityHrid === "string" && row.abilityHrid.startsWith("/abilities/") && lv > 0) {
-        abilityLevels[row.abilityHrid] = lv;
-      }
-    }
-    const houseRooms = {};
-    for (const row of Array.isArray(snap.rooms) ? snap.rooms : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.houseRoomHrid === "string" && row.houseRoomHrid.startsWith("/house_rooms/") && lv >= 0) {
-        houseRooms[row.houseRoomHrid] = lv;
-      }
-    }
-    const guildBuffs = {};
-    for (const row of Array.isArray(snap.shrines) ? snap.shrines : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.guildBuffHrid === "string" && row.guildBuffHrid.endsWith("_combat") && lv >= 0) {
-        guildBuffs[row.guildBuffHrid] = lv;
-      }
-    }
-    const achievements =
-      snap.achievements && typeof snap.achievements === "object"
-        ? Object.fromEntries(
-            Object.entries(snap.achievements).filter(([k, v]) => k.startsWith("/achievements/") && v === true)
-          )
-        : {};
-
-    const equipment = plannerExtractWornEquipmentFromSnapshot(snap);
-    const currentCombat = snap.currentCombat && typeof snap.currentCombat === "object" ? snap.currentCombat : {};
-
-    const membersById = new Map();
-    if (activeCombat.roomType === "party") {
-      const partyMembers =
-        partyRecord?.ownerKey === ownerKey &&
-        (!activeCombat.partyId || partyRecord.id === activeCombat.partyId) &&
-        Array.isArray(partyRecord.members)
-          ? partyRecord.members
-          : [];
-      for (const row of partyMembers) {
-        const cid = Number(row?.characterId);
-        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
-        membersById.set(cid, {
-          characterId: cid,
-          name: String(row.name || "")
-            .trim()
-            .slice(0, 64),
-          loadoutId: Number(row.loadoutId) || 0,
-          expectsSelectedLoadout: Number(row.loadoutId) > 0,
-          ...(row.loadoutStatus ? { loadoutStatus: row.loadoutStatus } : {}),
-          observed: {
-            hasProfile: Boolean(row.profile?.player),
-            hasLoadout: Boolean(row.loadout?.preset),
-            inBattle: false
-          },
-          ...(row.profile?.player
-            ? { profile: { observedAt: row.profile.observedAt || now, player: row.profile.player } }
-            : {}),
-          ...(row.loadout?.preset
-            ? {
-                loadout: {
-                  observedAt: row.loadoutViewedAt || row.loadout.observedAt || now,
-                  preset: row.loadout.preset
-                }
-              }
-            : {})
-        });
-      }
-      for (const unit of Array.isArray(activeCombat.battleUnits) ? activeCombat.battleUnits : []) {
-        const cid =
-          Number(unit.characterId) ||
-          [...membersById.values()].find((m) => unit.name && m.name === unit.name)?.characterId ||
-          0;
-        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
-        const existing = membersById.get(cid) || {
-          characterId: cid,
-          name: String(unit.name || "")
-            .trim()
-            .slice(0, 64),
-          loadoutId: 0,
-          expectsSelectedLoadout: false,
-          observed: { hasProfile: false, hasLoadout: false, inBattle: true }
-        };
-        existing.name =
-          existing.name ||
-          String(unit.name || "")
-            .trim()
-            .slice(0, 64);
-        existing.observed.inBattle = true;
-        const { characterId: _dropCid, ...safeUnit } = unit;
-        if (Object.keys(safeUnit).length) existing.battleUnit = safeUnit;
-        membersById.set(cid, existing);
-      }
-    }
-    const members = [...membersById.values()].sort((a, b) => a.characterId - b.characterId).slice(0, 4);
-    const roomType =
-      activeCombat.roomType === "party" || members.length > 0 || activeCombat.partyId > 0 ? "party" : "solo";
-
-    const signature = JSON.stringify(
-      plannerCanonicalObject({
-        ownerKey,
-        roomType,
-        actionHrid: activeCombat.actionHrid,
-        difficultyTier: activeCombat.difficultyTier,
-        equipment,
-        currentCombat,
-        levels,
-        members: members.map((m) => ({ characterId: m.characterId, loadoutId: m.loadoutId }))
-      })
-    );
-    const id = "cr_" + mwiSha256Hex(signature).slice(0, 20);
-
-    return {
-      schema: "mwi-combat-room-v1",
-      id,
-      ownerKey,
-      server: snap.server,
-      characterId,
-      characterName: snap.name,
-      roomType,
-      partyId: activeCombat.partyId || 0,
-      actionHrid: activeCombat.actionHrid,
-      difficultyTier: activeCombat.difficultyTier,
-      trigger: activeCombat.trigger,
-      firstSeenAt: now,
-      lastSeenAt: now,
-      battleCount: 1,
-      ...(snap.communityBuffs ? { communityBuffs: snap.communityBuffs } : {}),
-      self: {
-        gameMode: snap.gameMode || "standard",
-        levels,
-        abilityLevels,
-        equipment,
-        currentCombat,
-        houseRooms,
-        guildBuffs,
-        achievements
-      },
-      members
-    };
   }
 
   // Invite history also contains passive roster observations. Only read confirmed profile views.
@@ -6981,6 +6929,14 @@
     readerOptions = { itemKinds, supplyFields };
     return readerOptions;
   }
+  function fetchWithTimeout(url, options, timeoutMs) {
+    if (typeof AbortController !== "function") return pageWindow.fetch(url, options);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return Promise.resolve(pageWindow.fetch(url, { ...options, signal: controller.signal })).finally(() =>
+      clearTimeout(timer)
+    );
+  }
   globalThis.MwiPlannerViewedFragment = (game, raw, loadout, at) =>
     plannerViewedFragment(game, raw, loadout, at, linkReaderOptions());
   function captureStableLinkGame() {
@@ -7013,8 +6969,9 @@
     }
     const teammates = teammate ? [teammate] : [];
     let party;
-    if ("partyInfo" in game.state) {
-      const current = plannerCurrentParty(game);
+    const partyInfo = plannerPartyInfo(game);
+    if (partyInfo !== undefined) {
+      const current = plannerCurrentParty(game, partyInfo);
       const ownerKey = (game.host.startsWith("test.") ? "test:" : "live:") + game.character.id;
       const members = current.members.map((row) => {
         const member = {
@@ -7044,7 +7001,7 @@
     }
     // The guild reader only returns minimized records belonging to this character.
     try {
-      teammates.push(...(pageWindow.__mwiGuildCreditBridge?.viewedForPlanner?.(game.character.id) || []));
+      teammates.push(...(pageWindow.__mwiGuildCreditBridge?.viewedForPlanner?.(game.character.id, game) || []));
     } catch {
       /* Optional assistant. */
     }
@@ -7053,9 +7010,7 @@
       .catch(() => []);
     if (snapshot.accountProof) {
       try {
-        const proofs = await plannerSiblingProofs(game, (url, options) =>
-          pageWindow.fetch(url, { ...options, signal: AbortSignal.timeout(3000) })
-        );
+        const proofs = await plannerSiblingProofs(game, (url, options) => fetchWithTimeout(url, options, 3000));
         if (Object.keys(proofs).length) snapshot.siblingProofs = proofs;
       } catch {
         /* The current character still has its own proof. */
@@ -7165,9 +7120,14 @@
   network.watch((origin) => {
     plannerUrl = origin + "/";
     for (const link of document.querySelectorAll("a[" + linkAttribute + "]")) {
-      const target = new URL(link.href);
-      if (!["https://layu.love", "https://layu.shapez.ltd"].includes(target.origin)) continue;
-      link.href = origin + target.pathname + target.search + target.hash;
+      try {
+        const target = new URL(link.href);
+        if (!["https://layu.love", "https://layu.shapez.ltd"].includes(target.origin)) continue;
+        const next = origin + target.pathname + target.search + target.hash;
+        if (link.href !== next) link.href = next;
+      } catch {
+        // Ignore malformed hrefs.
+      }
     }
   });
 
@@ -7198,18 +7158,31 @@
       // Fall through to DOM and Clipboard API fallbacks.
     }
     let copied = false;
+    const prevActive = document.activeElement;
     try {
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
       ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
       (document.body || document.documentElement)?.appendChild(ta);
-      ta.focus();
+      try {
+        ta.focus({ preventScroll: true });
+      } catch {
+        ta.focus();
+      }
       ta.select();
       copied = Boolean(document.execCommand?.("copy"));
       ta.remove();
     } catch {
       // Fall through to Clipboard API fallback.
+    } finally {
+      try {
+        if (prevActive && prevActive.isConnected !== false && typeof prevActive.focus === "function") {
+          prevActive.focus({ preventScroll: true });
+        }
+      } catch {
+        // Ignore focus restoration errors.
+      }
     }
     if (!copied) {
       try {
@@ -7258,13 +7231,20 @@
     if (copied && link) {
       link.href = `${plannerUrl}?mwi_entry=${route}&mwi_clip=1#${route}`;
       flashCopiedHint(link);
-      window.setTimeout(() => {
+      window.clearTimeout(Number(link.dataset?.layuClipTimer || 0));
+      const clipTimer = window.setTimeout(() => {
+        if (link.dataset) delete link.dataset.layuClipTimer;
         if (link.href.includes("mwi_clip=1")) {
-          const target = new URL(link.href);
-          target.searchParams.delete("mwi_clip");
-          link.href = target.href;
+          try {
+            const target = new URL(link.href);
+            target.searchParams.delete("mwi_clip");
+            link.href = target.href;
+          } catch {
+            // Ignore malformed hrefs.
+          }
         }
       }, 5000);
+      if (link.dataset) link.dataset.layuClipTimer = String(clipTimer);
     }
     return copied;
   }
@@ -7294,23 +7274,37 @@
         return;
       stop();
       const data = await payload;
-      if (data && !tab.closed)
-        tab.postMessage({ type: "mwi-planner-delivery", id, kind, payload: data }, target.origin);
+      if (data && !tab.closed) {
+        try {
+          tab.postMessage({ type: "mwi-planner-delivery", id, kind, payload: data }, target.origin);
+        } catch {
+          // Ignore closed or unreachable target tab.
+        }
+      }
     }
     const deadline = Date.now() + 60000;
     const timer = window.setInterval(() => {
       if (tab.closed || Date.now() > deadline) return stop();
-      if (target) tab.postMessage({ type: "mwi-planner-offer", id }, target.origin);
+      if (target) {
+        try {
+          tab.postMessage({ type: "mwi-planner-offer", id }, target.origin);
+        } catch {
+          stop();
+        }
+      }
     }, 300);
     window.addEventListener("message", ready);
-    network.resolve().then((origin) => {
-      if (tab.closed) return stop();
-      target = new URL(origin);
-      target.hash = route;
-      if (kind === "bundle") target.searchParams.set("mwi_entry", route);
-      target.searchParams.set("handoff", id);
-      tab.location.replace(target.href);
-    });
+    network
+      .resolve()
+      .then((origin) => {
+        if (tab.closed) return stop();
+        target = new URL(origin);
+        target.hash = route;
+        if (kind === "bundle") target.searchParams.set("mwi_entry", route);
+        target.searchParams.set("handoff", id);
+        tab.location.replace(target.href);
+      })
+      .catch(() => stop());
     return true;
   }
 
@@ -7349,8 +7343,12 @@
         if (network.isFresh()) return;
         event.preventDefault();
         network.resolve().then((origin) => {
-          const target = new URL(link.href);
-          link.href = origin + target.pathname + target.search + target.hash;
+          try {
+            const target = new URL(link.href);
+            link.href = origin + target.pathname + target.search + target.hash;
+          } catch {
+            // Keep existing href if malformed.
+          }
           link.click();
         });
       };
@@ -7381,14 +7379,45 @@
     if (root.hasAttribute(ownerAttribute)) {
       if (!root.hasAttribute("data-layu-planner-sidebar-arrival")) {
         root.setAttribute("data-layu-planner-sidebar-arrival", "");
+        const linkSel = "a[" + linkAttribute + "]";
+        let upgradeQueued = false;
         const upgrade = () => {
-          for (const link of root.querySelectorAll("a[" + linkAttribute + "]")) {
+          upgradeQueued = false;
+          for (const link of root.querySelectorAll(linkSel)) {
             const route = link.getAttribute(linkAttribute);
-            if (["labyrinth", "simulator"].includes(route))
-              link.href = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (!["labyrinth", "simulator"].includes(route)) continue;
+            if (link.href.includes("mwi_clip=1")) continue;
+            const next = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (link.href !== next) link.href = next;
           }
         };
-        new MutationObserver(upgrade).observe(root, { childList: true, subtree: true });
+        const scheduleUpgrade = () => {
+          if (upgradeQueued) return;
+          upgradeQueued = true;
+          if (typeof window.requestAnimationFrame === "function") {
+            window.requestAnimationFrame(upgrade);
+          } else {
+            Promise.resolve().then(upgrade);
+          }
+        };
+        const hasPlannerLink = (nodes) => {
+          if (!nodes || !nodes.length) return false;
+          for (let i = 0; i < nodes.length; i++) {
+            const node = nodes[i];
+            if (node?.nodeType === 1 && (node.matches?.(linkSel) || node.querySelector?.(linkSel))) {
+              return true;
+            }
+          }
+          return false;
+        };
+        new MutationObserver((records) => {
+          for (let i = 0; i < records.length; i++) {
+            if (hasPlannerLink(records[i].addedNodes) || hasPlannerLink(records[i].removedNodes)) {
+              scheduleUpgrade();
+              return;
+            }
+          }
+        }).observe(root, { childList: true, subtree: true });
         upgrade();
       }
       return;
@@ -7408,8 +7437,11 @@
     });
     const [labyrinth, simulator] = entries;
 
+    let lastLocale = "";
     function localize() {
       const locale = readLocale();
+      if (locale === lastLocale) return;
+      lastLocale = locale;
       const [hint, ...names] = /^zh-(?:tw|hk|mo|hant)(?:-|$)/i.test(locale)
         ? ["在新分頁開啟", "迷宮配裝優化 LAYU", "超級戰鬥模擬器 LAYU"]
         : /^zh(?:-|$)/i.test(locale)
@@ -7421,11 +7453,45 @@
         if (!link.dataset?.layuHintTimer && link.textContent !== name) {
           link.textContent = name;
         }
-        link.setAttribute("aria-label", `${name} (${hint})`);
+        const ariaLabel = `${name} (${hint})`;
+        if (link.getAttribute?.("aria-label") !== ariaLabel) {
+          link.setAttribute("aria-label", ariaLabel);
+        }
       });
     }
 
-    const localeObserver = new MutationObserver(localize);
+    const isOwnEntry = (node) => {
+      const el = node?.nodeType === 1 ? node : node?.parentElement;
+      return Boolean(el && entries.some((entry) => entry === el || entry.contains?.(el)));
+    };
+    const localeObserver = new MutationObserver((records) => {
+      if (records.every((record) => isOwnEntry(record.target))) return;
+      localize();
+    });
+
+    let observingRoot = false;
+    const sidebarObserver = new MutationObserver((records) => {
+      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
+    });
+
+    function watchSidebar() {
+      if (sidebar?.isConnected) {
+        if (observingRoot) {
+          sidebarObserver.disconnect();
+          observingRoot = false;
+        } else {
+          sidebarObserver.disconnect();
+        }
+        sidebarObserver.observe(sidebar, { childList: true });
+        for (let ancestor = sidebar.parentElement; ancestor; ancestor = ancestor.parentElement) {
+          sidebarObserver.observe(ancestor, { childList: true });
+        }
+      } else if (!observingRoot) {
+        sidebarObserver.disconnect();
+        sidebarObserver.observe(root, { childList: true, subtree: true });
+        observingRoot = true;
+      }
+    }
 
     function mount() {
       const nextSidebar = sidebar?.isConnected ? sidebar : document.querySelector(sidebarSelector);
@@ -7433,6 +7499,7 @@
         localeObserver.disconnect();
         if (nextSidebar) localeObserver.observe(nextSidebar, { characterData: true, childList: true, subtree: true });
         sidebar = nextSidebar;
+        watchSidebar();
       }
       if (!sidebar) return;
 
@@ -7452,10 +7519,7 @@
       }
     }
 
-    const sidebarObserver = new MutationObserver((records) => {
-      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
-    });
-    sidebarObserver.observe(root, { childList: true, subtree: true });
+    watchSidebar();
     mount();
   }
 
@@ -7471,16 +7535,40 @@
   if (app.started) return;
   app.started = true;
   const { Core, Adapter, Store } = app;
-  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Workspace header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n#scene-title {\n  display: flex;\n  align-items: center;\n  min-height: 30px;\n  margin: 0;\n  padding: 4px 10px 6px;\n  font: inherit;\n  font-weight: 500;\n  color: #ffffff;\n}\n.active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-faint);\n}\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot { background: var(--scene-ok); }\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.apply-bar {\n  display: grid;\n  gap: 4px;\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.apply-btn {\n  width: 100%;\n  min-height: 32px;\n  font-weight: 600;\n  text-align: center;\n}\n.apply-btn.is-pending {\n  opacity: 0.78;\n  cursor: progress;\n}\n.apply-hint {\n  font-size: 0.85em;\n  color: var(--scene-muted);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  min-height: 1.4em;\n}\n.apply-hint.is-warn { color: var(--scene-warn); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.blocked-tag { color: var(--scene-danger); font-size: 0.82em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n.notice {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error { color: var(--scene-warn); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
+  const css = ":host {\n  display: block;\n  width: 21.25rem;\n  max-width: 100%;\n  min-width: 0;\n  text-align: left;\n  color: #eef0f8;\n  font: inherit;\n  font-size: 13px;\n  line-height: 1.45;\n  --scene-bg: #151824;\n  --scene-inset: #11141d;\n  --scene-surface: rgba(255, 255, 255, 0.05);\n  --scene-surface-hover: rgba(255, 255, 255, 0.1);\n  --scene-line: rgba(255, 255, 255, 0.075);\n  --scene-line-soft: rgba(255, 255, 255, 0.05);\n  --scene-line-strong: rgba(255, 255, 255, 0.14);\n  --scene-primary: #4c63c4;\n  --scene-primary-hover: #5a72d4;\n  --scene-muted: #969db8;\n  --scene-faint: #6c7391;\n  --scene-warn: #f2c46d;\n  --scene-ok: #6ad89a;\n  --scene-danger: #ec868e;\n  --scene-danger-bg: rgba(236, 134, 142, 0.14);\n  --scene-ease: cubic-bezier(0.16, 1, 0.3, 1);\n}\n* { box-sizing: border-box; }\nsection {\n  overflow-wrap: anywhere;\n  margin: 10px 0 12px;\n  padding: 10px;\n  background: var(--scene-bg);\n  border: 1px solid var(--scene-line);\n  border-radius: 8px;\n}\n:host([data-overview]) { width: 100%; }\n:host([data-overview]) section {\n  margin: 0;\n  padding: 6px 10px 10px;\n  border: 0;\n  border-radius: 0;\n  border-bottom: 1px solid var(--scene-line);\n}\n\np { margin: 0; line-height: 1.45; }\n\n/* Workspace header */\n.header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-bottom: 8px;\n  border-bottom: 1px solid var(--scene-line-soft);\n}\n#scene-title {\n  display: flex;\n  align-items: center;\n  min-height: 30px;\n  margin: 0;\n  padding: 4px 10px 6px;\n  font: inherit;\n  font-weight: 500;\n  color: #ffffff;\n}\n\n.header-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n  padding-bottom: 2px;\n}\n\n/* Base Controls */\nbutton, input, textarea, select {\n  font: inherit;\n  border-radius: 6px;\n}\nbutton {\n  color: inherit;\n  background: var(--scene-surface);\n  border: 1px solid var(--scene-line);\n  padding: 4px 10px;\n  min-height: 30px;\n  cursor: pointer;\n  text-align: start;\n  max-width: 100%;\n  min-width: 0;\n  overflow-wrap: anywhere;\n  transition: background-color .14s var(--scene-ease), border-color .14s var(--scene-ease), color .14s ease;\n}\nbutton:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: var(--scene-line-strong);\n  color: #ffffff;\n}\nbutton[aria-pressed=\"true\"], button.primary {\n  background: var(--scene-primary);\n  border-color: rgba(142, 164, 255, 0.42);\n  color: #ffffff;\n}\nbutton.primary:hover:not(:disabled) {\n  background: var(--scene-primary-hover);\n  border-color: rgba(158, 178, 255, 0.65);\n}\nbutton.danger {\n  background: var(--scene-danger-bg);\n  border-color: rgba(236, 134, 142, 0.5);\n  color: var(--scene-danger);\n}\nbutton.danger:hover:not(:disabled) { background: rgba(236, 134, 142, 0.24); }\nbutton.danger-text { color: var(--scene-danger); }\nbutton.danger-hover:hover:not(:disabled) {\n  color: var(--scene-danger);\n  background: var(--scene-danger-bg);\n  border-color: transparent;\n}\nbutton:disabled { opacity: .45; cursor: not-allowed; }\nbutton:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, li:focus, a:focus-visible {\n  outline: 2px solid #9ecfff;\n  outline-offset: 2px;\n}\n\n.icon-btn {\n  width: 28px;\n  min-height: 28px;\n  padding: 0;\n  flex: 0 0 28px;\n  display: inline-grid;\n  place-items: center;\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n}\n.icon-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.compact-btn {\n  min-height: 28px;\n  padding: 3px 9px;\n  font-size: 0.92em;\n  font-weight: 500;\n  white-space: nowrap;\n  text-align: center;\n}\n.ghost-btn {\n  background: transparent;\n  border-color: transparent;\n  color: var(--scene-muted);\n  padding: 3px 8px;\n}\n.ghost-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.copy-btn {\n  min-width: 5.5em;\n  text-align: center;\n}\nbutton.is-copied,\nbutton.is-copied:hover:not(:disabled) {\n  color: var(--scene-ok);\n}\nbutton.primary.is-copied,\nbutton.primary.is-copied:hover:not(:disabled) {\n  background: rgba(106, 216, 154, 0.22);\n  border-color: rgba(106, 216, 154, 0.55);\n  color: #d8fbe6;\n}\nsvg {\n  width: 14px;\n  height: 14px;\n  fill: none;\n  stroke: currentColor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\ninput, textarea, select {\n  color: #eef0f8;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line-strong);\n  padding: 5px 9px;\n  min-height: 30px;\n  min-width: 0;\n  width: 100%;\n  caret-color: #9ecfff;\n  transition: border-color .14s ease;\n}\ninput::placeholder, textarea::placeholder { color: var(--scene-faint); }\ntextarea { resize: vertical; }\n\n/* Simulator Export & Multi-Player Import */\n.import-match-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.import-choice-row { display: grid; gap: 4px; }\n.sim-export { gap: 8px; }\n.simulator-source, .simulator-targets {\n  min-width: 0;\n  margin: 0;\n  padding: 0;\n  border: 0;\n}\n.simulator-source legend, .simulator-targets legend {\n  margin-bottom: 5px;\n  padding: 0;\n  font-size: 0.85em;\n  color: var(--scene-faint);\n}\n.sim-source-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n  max-height: 108px;\n  overflow-y: auto;\n}\n.sim-chip {\n  min-height: 26px;\n  padding: 2px 9px;\n  font-size: 0.9em;\n  border-radius: 5px;\n  border-color: transparent;\n  background: rgba(255, 255, 255, 0.04);\n  color: var(--scene-muted);\n}\n.sim-chip:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.sim-target-grid {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  background: var(--scene-inset);\n  border: 1px solid var(--scene-line);\n  border-radius: 6px;\n  padding: 3px;\n}\n.simulator-export-target {\n  display: flex;\n  align-items: baseline;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 2px 8px;\n  width: 100%;\n  min-height: 30px;\n  padding: 4px 8px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  text-align: left;\n}\n.simulator-export-target:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n}\n.simulator-export-target small {\n  color: var(--scene-faint);\n  font-size: 0.82em;\n  overflow-wrap: anywhere;\n}\n.simulator-export-target[aria-pressed=\"true\"] small { color: #d9e2ff; }\n.sim-result {\n  display: grid;\n  gap: 6px;\n  padding-top: 8px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.sim-route { font-size: 0.9em; color: #e4e7f7; }\n.sim-warn { font-size: 0.85em; color: var(--scene-warn); }\n\n/* Scene Chips Row */\n.choices {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 5px;\n}\n.choice-chip {\n  min-height: 30px;\n  padding: 4px 10px;\n  border-radius: 6px;\n  background: rgba(255, 255, 255, 0.045);\n  border-color: var(--scene-line);\n  -webkit-touch-callout: none;\n  user-select: none;\n}\n.add-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.add-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.add-btn.compact-icon {\n  width: 30px;\n  padding: 0;\n  flex: 0 0 30px;\n}\n.add-btn.compact-icon .add-label { display: none; }\n.import-btn {\n  min-height: 30px;\n  padding: 4px 8px;\n  border-radius: 6px;\n  border-color: transparent;\n  background: transparent;\n  color: var(--scene-muted);\n  white-space: nowrap;\n}\n.import-btn:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.empty { color: var(--scene-faint); font-size: 0.92em; margin-inline-end: 2px; }\n.muted { color: var(--scene-muted); font-size: 0.9em; }\n\n/* Contextual Active Scene Panel */\n.active-scene {\n  margin-top: 8px;\n  padding: 7px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line-soft);\n  border-inline-start: 2px solid var(--scene-ok);\n  border-radius: 6px;\n}\n.active-scene[data-state=\"diff\"] { border-inline-start-color: var(--scene-warn); }\n.active-head {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n.diff-toggle {\n  flex: 1 1 auto;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n  min-height: 26px;\n  padding: 2px 4px;\n  margin: -2px 0 -2px -4px;\n  border: 0;\n  background: transparent;\n  text-align: start;\n}\n.diff-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border: 0; }\n.diff-toggle:disabled { opacity: 1; cursor: default; }\n.active-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 50%;\n  flex: 0 0 6px;\n  background: var(--scene-ok);\n}\n.active-scene[data-state=\"diff\"] .active-dot { background: var(--scene-warn); }\n.active-name { font-weight: 600; color: #eef0f8; }\n.active-sep { color: var(--scene-faint); }\n#summary { color: var(--scene-ok); font-weight: 500; }\n#summary.pending { color: var(--scene-warn); }\n.diff-caret {\n  display: inline-flex;\n  color: var(--scene-faint);\n  transition: transform .15s var(--scene-ease);\n}\n.active-scene.diff-open .diff-caret { transform: rotate(180deg); }\n\n.apply-bar {\n  display: grid;\n  gap: 4px;\n  margin-top: 6px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.apply-btn {\n  width: 100%;\n  min-height: 32px;\n  font-weight: 600;\n  text-align: center;\n}\n.apply-btn.is-pending {\n  opacity: 0.78;\n  cursor: progress;\n}\n.apply-hint {\n  font-size: 0.85em;\n  color: var(--scene-muted);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  min-height: 1.4em;\n}\n.apply-hint.is-warn { color: var(--scene-warn); }\n\n.active-actions {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px;\n  margin-top: 5px;\n  padding-top: 5px;\n  border-top: 1px solid var(--scene-line-soft);\n}\n.active-actions-left, .active-actions-right {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n}\n.active-actions-right { margin-inline-start: auto; gap: 4px; }\n.update-button,\n.remove-button {\n  width: calc(4em + 24px);\n  flex: 0 0 auto;\n  text-align: center;\n}\n.remove-button.danger,\n.remove-button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Difference List */\n.diff-panel {\n  margin-top: 7px;\n  padding-top: 6px;\n  border-top: 1px solid var(--scene-line-soft);\n}\nol { list-style: none; padding: 0; margin: 0; }\nli {\n  padding: 6px 0;\n  border-bottom: 1px solid var(--scene-line-soft);\n  overflow-wrap: anywhere;\n}\nli:last-child { border-bottom: 0; padding-bottom: 0; }\n.change-title {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-bottom: 2px;\n}\n.change-title strong { flex: 1; font-weight: 500; color: #eef0f8; }\n.change-title button {\n  min-height: 24px;\n  border: 0;\n  background: transparent;\n  padding: 2px 6px;\n  color: #9ecfff;\n  font-size: 0.9em;\n}\n.change-title button:hover { background: rgba(158, 207, 255, 0.12); border: 0; }\n.unlocated-tag { color: var(--scene-warn); font-size: 0.85em; }\n.blocked-tag { color: var(--scene-danger); font-size: 0.82em; }\n.values {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n  gap: 6px;\n  font-size: 0.92em;\n}\n.values .current { color: var(--scene-muted); }\n.values .arrow { color: var(--scene-faint); }\n.values .goal { color: var(--scene-warn); }\ndetails summary {\n  padding: 4px 0;\n  cursor: pointer;\n  color: var(--scene-muted);\n  font-size: 0.9em;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-size: 0.84em;\n  padding: 7px 8px;\n  margin: 4px 0 0;\n  background: var(--scene-inset);\n  border-radius: 5px;\n}\n\n/* Inline Editors & Overflow Menu */\n.editor {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 7px;\n  margin-top: 8px;\n  padding: 8px 9px;\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid var(--scene-line);\n  border-radius: 7px;\n}\n.editor-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n}\n.editor-title {\n  font-size: 0.92em;\n  font-weight: 500;\n  color: #eef0f8;\n}\n.inline-form-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.inline-form-row input { flex: 1 1 140px; }\n.actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n.split-actions { justify-content: space-between; }\n\n.menu {\n  display: grid;\n  gap: 5px;\n  margin-bottom: 8px;\n  padding: 5px;\n  background: #1c2030;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 7px;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);\n}\n.menu.menu-inline {\n  margin: 6px 0 0;\n}\n.menu-group {\n  display: grid;\n  gap: 3px;\n  padding-bottom: 5px;\n  border-bottom: 1px solid var(--scene-line);\n}\n.menu-label {\n  font-size: 0.82em;\n  color: var(--scene-faint);\n  padding: 2px 7px 0;\n}\n.menu-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 2px;\n}\n.menu button {\n  background: transparent;\n  border-color: transparent;\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 0.92em;\n  color: #d9ddf0;\n}\n.menu button:hover:not(:disabled) {\n  background: var(--scene-surface-hover);\n  border-color: transparent;\n  color: #ffffff;\n}\n.menu button.danger-text { color: var(--scene-danger); }\n.menu button.danger-text:hover:not(:disabled) { background: var(--scene-danger-bg); color: var(--scene-danger); }\n.menu button.danger,\n.menu button.danger:hover:not(:disabled) {\n  background: rgba(236, 134, 142, 0.24);\n  border-color: rgba(236, 134, 142, 0.65);\n  color: #ffd9dc;\n  font-weight: 600;\n}\n\n/* Notice / Undo / Error — Non-shifting Floating Toast */\n.notice {\n  position: fixed;\n  inset: auto 18px 20px auto;\n  z-index: 99990;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n  max-width: min(360px, calc(100vw - 36px));\n  margin: 0;\n  padding: 7px 11px;\n  background: #191d2c;\n  border: 1px solid var(--scene-line-strong);\n  border-radius: 8px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);\n  font-size: 0.9em;\n  color: #eef0f8;\n}\n#status { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; }\n#status.error { color: var(--scene-warn); }\n\n/* Slot Markers */\n:host([data-mwi-scene-marker]) {\n  display: block;\n  width: 100%;\n  max-width: 100%;\n  margin-top: 4px;\n  color: #ffe09c;\n  font: 11px/1.36 -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Microsoft YaHei\", sans-serif;\n}\n.target-markers {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  gap: 2px;\n  overflow-wrap: anywhere;\n}\n.target-value {\n  display: block;\n  padding: 1px 3px;\n  border-radius: 3px;\n  background: rgba(255, 190, 79, 0.16);\n  color: #ffe3a8;\n  font-weight: 600;\n}\n.target-ability {\n  background: #ffd06a;\n  color: #221a0a;\n  font-weight: 700;\n}\n.target-condition {\n  padding: 1px 3px;\n  color: #c5e6ff;\n  cursor: default;\n}\n\n[hidden] { display: none !important; }\n::selection { background: #4c63c4; color: #fff; }\n* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }\n@media (pointer: coarse) {\n  button, .icon-btn, .compact-btn, .choice-chip, .add-btn, .import-btn { min-height: 40px; }\n  .icon-btn { width: 40px; flex-basis: 40px; }\n}\n@media (max-width: 420px) {\n  .menu-grid { grid-template-columns: minmax(0, 1fr); }\n}\n@media (prefers-reduced-motion: reduce) {\n  * { scroll-behavior: auto !important; transition: none !important; }\n}\n";
+  const MARKER_CSS = [
+    "* { box-sizing: border-box; }",
+    ':host([data-mwi-scene-marker]) { display: block; width: 100%; max-width: 100%; margin-top: 4px; color: #ffe09c; font: 11px/1.36 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }',
+    ".target-markers { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; overflow-wrap: anywhere; }",
+    ".target-value { display: block; padding: 1px 3px; border-radius: 3px; background: rgba(255, 190, 79, 0.16); color: #ffe3a8; font-weight: 600; }",
+    ".target-ability { background: #ffd06a; color: #221a0a; font-weight: 700; }",
+    ".target-condition { padding: 1px 3px; color: #c5e6ff; cursor: default; }"
+  ].join("\n");
+  let markerSheet = null;
+  function attachMarkerStyle(shadow) {
+    if ("adoptedStyleSheets" in shadow && typeof CSSStyleSheet === "function") {
+      try {
+        if (!markerSheet) { markerSheet = new CSSStyleSheet(); markerSheet.replaceSync(MARKER_CSS); }
+        shadow.adoptedStyleSheets = [markerSheet];
+        return;
+      } catch (_) { /* Fallback to inline style element. */ }
+    }
+    shadow.append(el("style", MARKER_CSS));
+  }
   let mounted = null, context = null, rows = [], selectedId = null, busy = false, undo = null, confirmation = null;
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
   const markers = new Map(), pickerGuides = new Map();
   let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
   let cachedDiffKey = "", cachedPlan = null, cachedItemMap = null, cachedAbilityMap = null, pickerFrame = 0;
-  let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null;
+  let lastPanel = null, lastRawRef = null, lastRawJson = "", lastCharacterId = 0;
+  let lastRenderedPlan = null, lastRenderedKey = "", lastMissing = 0;
+  let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null, simCopyTimer = null;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
-  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-loadout-scenes") : null;
+  let channel = null;
+  if (typeof BroadcastChannel === "function") {
+    try { channel = new BroadcastChannel("mwi-layu-loadout-scenes"); } catch (_) { channel = null; }
+  }
 
   function el(tag, text, attrs = {}) {
     const node = document.createElement(tag);
@@ -7546,6 +7634,13 @@
     pickerGuides.clear();
     for (const { host } of markers.values()) host.remove();
     markers.clear();
+    lastRenderedPlan = null;
+    lastRenderedKey = "";
+    lastMissing = 0;
+  }
+  function hasDisconnectedMarker() {
+    for (const marker of markers.values()) if (!marker.host.isConnected) return true;
+    return false;
   }
   function clearPendingApply() {
     pendingApply = null;
@@ -7555,6 +7650,7 @@
   function detach() {
     loading++;
     clearTimeout(messageTimer);
+    clearTimeout(simCopyTimer); simCopyTimer = null;
     clearPendingApply();
     clearHighlights();
     mounted?.host.remove();
@@ -7563,6 +7659,10 @@
     rows = [];
     selectedId = null;
     last = "";
+    lastPanel = null;
+    lastRawRef = null;
+    lastRawJson = "";
+    lastCharacterId = 0;
     undo = null;
     confirmation = null;
     diffOpen = false;
@@ -7773,7 +7873,7 @@
   function planOptions(ctx) {
     const catalog = app.Overview?.clientData?.() || null;
     return {
-      itemDetails: catalog?.items || app.Overview?.itemDetails?.() || null,
+      itemDetails: catalog?.items || null,
       abilityDetails: catalog?.abilities || null,
       comparatorDetails: catalog?.comparators || null,
       characterItemMap: ctx.props?.characterItemMap instanceof Map ? ctx.props.characterItemMap : null,
@@ -8475,7 +8575,6 @@
       simulatorResult.hidden = true;
       for (const btn of simulatorTargetButtons) btn.setAttribute("aria-pressed", "false");
     }
-    let simCopyTimer = null;
     const simulatorCopy = button("复制内容", () => run(async () => {
       if (!generatedSimulator) return;
       try {
@@ -8602,15 +8701,17 @@
     reload();
   }
 
-  function syncTargets(changes) {
+  function syncTargets(changes, targetMap = null) {
     const targets = new Set(), slotTargets = new Set(), groups = new Map();
     unresolved = [];
     for (const change of changes) {
-      const destination = Adapter.target(context, change);
+      const destination = targetMap ? targetMap.get(change) : Adapter.target(context, change);
       if (!destination) { unresolved.push(change); continue; }
       targets.add(destination);
       destination.setAttribute("data-mwi-scene-change", change.kind);
-      let slot = Adapter.target(context, { ...change, kind: change.kind.replace(/_trigger$/, "") });
+      let slot = change.kind.endsWith("_trigger")
+        ? Adapter.target(context, { ...change, kind: change.kind.slice(0, -8) })
+        : destination;
       if (change.kind === "setting") slot = slot?.closest('[class*="LoadoutsPanel_metadata__"]') || slot;
       if (slot?.matches("label")) slot = slot.parentElement;
       if (!slot) continue;
@@ -8638,7 +8739,8 @@
       if (!marker) {
         const host = el("span", null, { "data-mwi-scene-marker": "" }), shadow = host.attachShadow({ mode: "open" });
         const content = el("div", null, { class: "target-markers" });
-        shadow.append(el("style", css), content);
+        attachMarkerStyle(shadow);
+        shadow.append(content);
         for (const type of ["click", "dblclick", "pointerdown", "keydown"]) host.addEventListener(type, event => event.stopPropagation());
         slot.append(host);
         marker = { host, content, key: null };
@@ -8769,9 +8871,9 @@
     ui.activeScene.hidden = !row && !failure;
     ui.activeActions.hidden = !row || Boolean(failure);
     ui.stopDirect.hidden = !row;
-    ui.list.replaceChildren();
 
     if (failure) {
+      ui.list.replaceChildren();
       clearHighlights();
       ui.applyBar.hidden = true;
       ui.activeName.textContent = row ? row.name : "读取异常";
@@ -8785,6 +8887,7 @@
       return;
     }
     if (!row) {
+      ui.list.replaceChildren();
       clearHighlights();
       ui.applyBar.hidden = true;
       ui.summary.textContent = "";
@@ -8796,6 +8899,7 @@
     let plan;
     try { plan = currentPlan(context, row); }
     catch (error) {
+      ui.list.replaceChildren();
       clearHighlights();
       ui.applyBar.hidden = true;
       message(error.message, true);
@@ -8809,8 +8913,18 @@
     }
 
     const changes = plan.changes;
-    const blockedByChange = new Map(plan.blockedSteps.map(step => [step.change, step.blockedReason]));
-    const missing = changes.filter(change => !Adapter.target(context, change)).length;
+    const renderDiffKey = `${cachedDiffKey}|${context.scope}|${row.id}|${row.name}`;
+    const reuseRenderedDiff = lastRenderedPlan === plan && lastRenderedKey === renderDiffKey;
+    let targetMap = null, missing = lastMissing;
+    if (!reuseRenderedDiff) {
+      targetMap = new Map();
+      missing = 0;
+      for (const change of changes) {
+        const dest = Adapter.target(context, change);
+        targetMap.set(change, dest);
+        if (!dest) missing++;
+      }
+    }
     ui.activeName.textContent = row.name;
     ui.activeSep.hidden = false;
     ui.summary.textContent = changes.length ? `${changes.length} 项差异${missing ? ` · ${missing} 项未定位` : ""}` : "配装已一致";
@@ -8846,60 +8960,113 @@
       }
     }
 
-    for (const change of changes) {
-      const li = el("li", null, { tabindex: "-1" }), title = el("div", null, { class: "change-title" });
-      title.append(el("strong", change.label));
-      const blockedReason = blockedByChange.get(change);
-      if (blockedReason) title.append(el("span", blockedReason, { class: "blocked-tag" }));
-      const destination = Adapter.target(context, change);
-      if (destination) title.append(button("定位", () => {
-        destination.scrollIntoView({ block: "center", behavior: "instant" });
-        destination.removeAttribute("data-mwi-scene-pulse");
-        void destination.offsetWidth;
-        destination.setAttribute("data-mwi-scene-pulse", "");
-      }, { "aria-label": `定位${change.label}` }));
-      else title.append(el("span", "未定位", { class: "unlocated-tag" }));
-      const values = el("div", null, { class: "values" });
-      const fromText = Adapter.describe(context, change, change.from);
-      const toText = Adapter.describe(context, change, change.to);
-      values.append(
-        el("div", fromText, { class: "current", "aria-label": `当前：${fromText}` }),
-        el("span", "→", { class: "arrow", "aria-hidden": "true" }),
-        el("div", toText, { class: "goal", "aria-label": `目标：${toText}` })
-      );
-      li.append(title, values);
-      if (change.kind.endsWith("_trigger")) {
-        const details = el("details", null);
-        details.append(el("summary", "完整数据"), el("pre", JSON.stringify({ current: change.from, target: change.to }, null, 2)));
-        li.append(details);
+    if (!reuseRenderedDiff) {
+      const blockedByChange = new Map(plan.blockedSteps.map(step => [step.change, step.blockedReason]));
+      ui.list.replaceChildren();
+      for (const change of changes) {
+        const li = el("li", null, { tabindex: "-1" }), title = el("div", null, { class: "change-title" });
+        title.append(el("strong", change.label));
+        const blockedReason = blockedByChange.get(change);
+        if (blockedReason) title.append(el("span", blockedReason, { class: "blocked-tag" }));
+        const destination = targetMap.get(change);
+        if (destination) title.append(button("定位", () => {
+          destination.scrollIntoView({ block: "center", behavior: "instant" });
+          destination.removeAttribute("data-mwi-scene-pulse");
+          void destination.offsetWidth;
+          destination.setAttribute("data-mwi-scene-pulse", "");
+        }, { "aria-label": `定位${change.label}` }));
+        else title.append(el("span", "未定位", { class: "unlocated-tag" }));
+        const values = el("div", null, { class: "values" });
+        const fromText = Adapter.describe(context, change, change.from);
+        const toText = Adapter.describe(context, change, change.to);
+        values.append(
+          el("div", fromText, { class: "current", "aria-label": `当前：${fromText}` }),
+          el("span", "→", { class: "arrow", "aria-hidden": "true" }),
+          el("div", toText, { class: "goal", "aria-label": `目标：${toText}` })
+        );
+        li.append(title, values);
+        if (change.kind.endsWith("_trigger")) {
+          const details = el("details", null);
+          details.append(el("summary", "完整数据"), el("pre", JSON.stringify({ current: change.from, target: change.to }, null, 2)));
+          li.append(details);
+        }
+        ui.list.append(li);
       }
-      ui.list.append(li);
-    }
 
-    if (!changes.length) setDiffOpen(false);
-    else if (missing) setDiffOpen(true);
-    else setDiffOpen(diffOpen);
-    syncTargets(changes);
-    syncPicker();
+      if (!changes.length) setDiffOpen(false);
+      else if (missing) setDiffOpen(true);
+      else setDiffOpen(diffOpen);
+      syncTargets(changes, targetMap);
+      lastRenderedPlan = plan;
+      lastRenderedKey = renderDiffKey;
+      lastMissing = missing;
+      syncPicker();
+    } else {
+      if (!changes.length) setDiffOpen(false);
+      else if (missing) setDiffOpen(true);
+      else setDiffOpen(diffOpen);
+    }
+  }
+
+  function safeRawJson(raw) {
+    try { return JSON.stringify(raw); } catch (_) { return ""; }
+  }
+  function canSkipTick() {
+    if (!mounted || !context || failure || !mounted.host.isConnected || pendingApply) return false;
+    const panel = lastPanel, ctrl = context.controller;
+    if (!panel || !ctrl || !lastRawRef || !panel.isConnected || panel.closest("[hidden]") || !panel.getClientRects().length ||
+        !context.details.isConnected || !context.setup.isConnected || context.details.closest("[hidden]")) return false;
+    const props = ctrl.props;
+    if (!props || props.characterInfo?.characterID !== lastCharacterId) return false;
+    if (context.overview) {
+      if (!app.Overview.hasActiveScene?.() || ctrl.state?.selectedCharacterLoadoutId !== null ||
+          !context.sceneMount?.isConnected || !panel.contains(context.details)) return false;
+    } else {
+      if (app.Overview.hasActiveScene?.() || ctrl.state?.selectedCharacterLoadoutId !== context.raw.id ||
+          context.details.closest("[data-mwi-loadout-overview]")) return false;
+    }
+    const rawRef = props.characterLoadoutDict?.[context.raw.id];
+    if (!rawRef || rawRef !== lastRawRef) return false;
+    if (safeRawJson(rawRef) !== lastRawJson) return false;
+    if (selected() && (props.characterItemMap !== cachedItemMap || props.characterAbilityMap !== cachedAbilityMap)) return false;
+    if (highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
+        highlightedSlots.some(node => !node.isConnected) || hasDisconnectedMarker() ||
+        unresolved.some(change => Adapter.target(context, change))) return false;
+    context.props = props;
+    return true;
   }
 
   function tick() {
     if (document.hidden) return;
     app.Overview.sync();
+    if (canSkipTick()) {
+      syncPicker();
+      return;
+    }
     try {
       const ctx = Adapter.current();
       if (!ctx) { if (mounted) detach(); return; }
       const recovered = Boolean(failure);
       failure = "";
       document.querySelector("#mwi-loadout-scenes-unavailable")?.remove();
+      const rawRef = ctx.rawRef ?? ctx.props?.characterLoadoutDict?.[ctx.raw.id] ?? null;
+      const charId = ctx.characterId ?? ctx.props?.characterInfo?.characterID ?? 0;
       if (!mounted || context.scope !== ctx.scope || context.details !== ctx.details || !mounted.host.isConnected) {
         detach();
         mount(ctx);
         last = Core.stable(ctx.raw);
+        lastPanel = ctx.panel;
+        lastRawRef = rawRef;
+        lastRawJson = rawRef ? safeRawJson(rawRef) : "";
+        lastCharacterId = charId;
         return;
       }
       const fingerprint = Core.stable(ctx.raw);
       context = ctx;
+      lastPanel = ctx.panel;
+      lastRawRef = rawRef;
+      lastRawJson = rawRef ? safeRawJson(rawRef) : "";
+      lastCharacterId = charId;
       if (pendingApply && (pendingApply.scope !== ctx.scope || pendingApply.fingerprint !== fingerprint)) {
         clearPendingApply();
       }
@@ -8907,9 +9074,10 @@
           (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap)) ||
           highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
-          [...markers.values()].some(marker => !marker.host.isConnected) || unresolved.some(change => Adapter.target(ctx, change))) {
+          hasDisconnectedMarker() || unresolved.some(change => Adapter.target(ctx, change))) {
         last = fingerprint;
         cachedDiffKey = "";
+        lastRenderedPlan = null;
         render();
         if (recovered) message("");
       }
@@ -8968,29 +9136,67 @@
     document.head.append(style);
     const panelSelector = '[class*="LoadoutsPanel_loadoutsPanel__"]';
     const ownedSelector = '.mwi-overview-scene-count, [data-mwi-overview-status], #mwi-loadout-scenes-host, #mwi-loadout-scenes-unavailable, [data-mwi-scene-marker], [data-mwi-picker-guide], [data-mwi-trigger-guide]';
-    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "style", "class"] };
-    const observer = new MutationObserver(records => {
-      const relevant = records.some(record => {
-        const target = record.target;
-        if (target.nodeType !== 1 || target.closest(ownedSelector)) return false;
-        if (record.type === "attributes") return Boolean(target.closest(panelSelector) || target.querySelector(panelSelector));
-        const nodes = [...record.addedNodes, ...record.removedNodes].filter(node =>
-          node.nodeType !== 1 || !node.matches(ownedSelector));
-        return nodes.length && (target.closest(panelSelector) || nodes.some(node => node.nodeType === 1 &&
-          (node.matches(panelSelector) || node.querySelector(panelSelector))));
+    const observeRoot = document.getElementById("root") || document.body;
+    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "class"] };
+    let cachedPanel = document.querySelector(panelSelector);
+    let tickFrame = 0;
+    const scheduleTick = () => {
+      if (tickFrame || document.hidden) return;
+      tickFrame = requestAnimationFrame(() => {
+        tickFrame = 0;
+        tick();
       });
-      if (!relevant) { schedulePickerSync(); return; }
-      observer.disconnect();
-      try { tick(); } finally { observer.observe(document.documentElement, options); }
+    };
+    const isRelevantMutation = records => {
+      if (cachedPanel && !cachedPanel.isConnected) {
+        cachedPanel = null;
+        return true;
+      }
+      const panel = cachedPanel;
+      for (const record of records) {
+        const target = record.target;
+        if (target.nodeType !== 1 || target.closest(ownedSelector)) continue;
+        if (panel) {
+          if (record.type === "attributes") {
+            if (panel.contains(target) || target.contains(panel)) return true;
+            continue;
+          }
+          if (panel.contains(target)) {
+            for (const list of [record.addedNodes, record.removedNodes]) {
+              for (const node of list) {
+                if (node.nodeType !== 1 || !node.matches(ownedSelector)) return true;
+              }
+            }
+          }
+          continue;
+        }
+        if (record.type !== "childList") continue;
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1 || node.matches(ownedSelector)) continue;
+          const found = node.matches(panelSelector) ? node : node.querySelector(panelSelector);
+          if (found) { cachedPanel = found; return true; }
+        }
+      }
+      return false;
+    };
+    const observer = new MutationObserver(records => {
+      if (document.hidden) return;
+      if (isRelevantMutation(records)) scheduleTick();
+      else schedulePickerSync();
     });
     tick();
-    observer.observe(document.documentElement, options);
+    observer.observe(observeRoot, options);
     setInterval(tick, 650);
     channel?.addEventListener("message", event => { if (event.data?.scope === context?.scope) reload(); });
     document.addEventListener("input", event => {
       if (event.target?.closest?.('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]')) schedulePickerSync();
     }, true);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) { tick(); reload(); } });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      const prevHost = mounted?.host, prevLoading = loading;
+      tick();
+      if (mounted && mounted.host === prevHost && loading === prevLoading) reload();
+    });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

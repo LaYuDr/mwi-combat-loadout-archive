@@ -5,13 +5,23 @@
   const field = "selectedCharacterLoadoutId";
   const sessions = new Map();
   const id = value => Number.isSafeInteger(value) && value >= 0;
+  let cachedOrigin = "", cachedChar = 0, cachedType = "", cachedHrid = "", cachedScopeKey = "";
   function scope(props, state) {
     const action = props?.actionDetail, character = props?.characterInfo?.characterID;
     if (!Number.isSafeInteger(character) || character <= 0 ||
         typeof action?.hrid !== "string" || !action.hrid.startsWith("/actions/") ||
         typeof action.type !== "string" || !action.type.startsWith("/action_types/") ||
         state?.actionDetail?.hrid !== action.hrid || !Array.isArray(state.loadoutOptions)) return null;
-    return prefix + JSON.stringify([location.origin, character, action.type, action.hrid]);
+    const origin = location.origin;
+    if (origin === cachedOrigin && character === cachedChar && action.type === cachedType && action.hrid === cachedHrid) {
+      return cachedScopeKey;
+    }
+    cachedOrigin = origin;
+    cachedChar = character;
+    cachedType = action.type;
+    cachedHrid = action.hrid;
+    cachedScopeKey = prefix + JSON.stringify([origin, character, action.type, action.hrid]);
+    return cachedScopeKey;
   }
   function available(props, state, value) {
     if (!id(value) || !state.loadoutOptions.some(option => option.value === value && !option.disabled)) return false;
@@ -99,10 +109,12 @@
     });
   }
   function tick() {
-    const contexts = app.Adapter.actionContexts(), active = new Set(contexts.map(ctx => ctx.controller));
+    if (document.hidden) return;
+    const contexts = app.Adapter.actionContexts();
+    const byController = new Map(contexts.map(ctx => [ctx.controller, ctx]));
     for (const session of sessions.values()) {
-      const ctx = contexts.find(ctx => ctx.controller === session.controller);
-      if (!active.has(session.controller) || ctx.panel !== session.panel) detach(session);
+      const ctx = byController.get(session.controller);
+      if (!ctx || ctx.panel !== session.panel) detach(session);
     }
     for (const ctx of contexts) {
       try {
@@ -138,16 +150,74 @@
   function start() {
     if (started) return;
     started = true;
-    let queued = false;
-    const schedule = () => {
-      if (queued) return;
-      queued = true;
-      queueMicrotask(() => { queued = false; tick(); });
+    const actionSelector = '[class*="SkillActionDetail_skillActionDetail__"]';
+    const interactiveSelector = `${actionSelector}, [role="listbox"], [role="option"]`;
+    let lastTickAt = 0, scheduledTimer = null, scheduledFrame = 0;
+    const fire = () => {
+      scheduledTimer = null;
+      scheduledFrame = 0;
+      lastTickAt = Date.now();
+      tick();
     };
-    new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    const schedule = () => {
+      if (document.hidden || scheduledTimer || scheduledFrame) return;
+      const elapsed = Date.now() - lastTickAt;
+      if (elapsed >= 100) {
+        if (typeof requestAnimationFrame === "function") scheduledFrame = requestAnimationFrame(fire);
+        else scheduledTimer = setTimeout(fire, 16);
+      } else {
+        scheduledTimer = setTimeout(() => {
+          scheduledTimer = null;
+          if (typeof requestAnimationFrame === "function") scheduledFrame = requestAnimationFrame(fire);
+          else fire();
+        }, 100 - elapsed);
+      }
+    };
+    const containsActiveSession = node => {
+      for (const session of sessions.values()) {
+        if (!session.panel.isConnected || node.contains(session.panel)) return true;
+      }
+      return false;
+    };
+    const isRelevantRecord = record => {
+      const target = record.target;
+      if (target.nodeType !== 1 || target.hasAttribute?.("data-mwi-action-memory-status")) return false;
+      if (record.type === "attributes") {
+        if (target.closest(actionSelector)) return true;
+        if (sessions.size > 0 && containsActiveSession(target)) return true;
+        return record.attributeName === "hidden" && Boolean(target.querySelector(actionSelector));
+      }
+      if (target.closest(actionSelector)) {
+        for (const list of [record.addedNodes, record.removedNodes]) {
+          for (const node of list) {
+            if (node.nodeType !== 1 || !node.hasAttribute("data-mwi-action-memory-status")) return true;
+          }
+        }
+        return false;
+      }
+      if (sessions.size > 0 && containsActiveSession(target)) return true;
+      for (const node of record.addedNodes) {
+        if (node.nodeType === 1 && !node.hasAttribute("data-mwi-action-memory-status") &&
+            (node.matches(actionSelector) || node.querySelector(actionSelector))) return true;
+      }
+      for (const node of record.removedNodes) {
+        if (node.nodeType === 1 && !node.hasAttribute("data-mwi-action-memory-status") &&
+            (node.matches(actionSelector) || node.querySelector(actionSelector))) return true;
+      }
+      return false;
+    };
+    new MutationObserver(records => {
+      if (document.hidden) return;
+      if (records.some(isRelevantRecord)) schedule();
+    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden"] });
+    const onInteraction = event => {
+      if (document.hidden) return;
+      if (sessions.size === 0 && !event.target?.closest?.(interactiveSelector)) return;
+      tick();
+    };
     // Capture before the first menu interaction, including portals and keyboard use.
-    document.addEventListener("pointerdown", tick, true);
-    document.addEventListener("keydown", tick, true);
+    document.addEventListener("pointerdown", onInteraction, { capture: true, passive: true });
+    document.addEventListener("keydown", onInteraction, true);
     document.addEventListener("keydown", reselect, true);
     document.addEventListener("click", reselect, true);
     document.addEventListener("visibilitychange", tick);

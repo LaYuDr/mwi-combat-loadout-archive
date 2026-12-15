@@ -76,6 +76,12 @@
     return class NativePreview extends React.Component {
       state = { failed: false };
       static getDerivedStateFromError() { return { failed: true }; }
+      shouldComponentUpdate(nextProps, nextState) {
+        return this.state.failed !== nextState.failed ||
+          this.props.snapshot !== nextProps.snapshot ||
+          this.props.nativeProps?.t !== nextProps.nativeProps?.t ||
+          this.props.getCatalog !== nextProps.getCatalog;
+      }
       componentDidUpdate(previous) {
         if (this.state.failed && previous.snapshot !== this.props.snapshot) this.setState({ failed: false });
       }

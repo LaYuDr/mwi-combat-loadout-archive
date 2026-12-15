@@ -66,10 +66,9 @@
       loadoutTag: LABYRINTH_TAG,
       loadoutName: name
     };
-    const payloadText = JSON.stringify(payload);
-    const choices = Core().importChoices(payloadText);
+    const choices = Core().parseImportData ? Core().parseImportData(payload) : Core().importChoices(payload);
     if (choices.length !== 1) throw Error(`方案“${name}”配装内容无法识别。`);
-    return payloadText;
+    return payload;
   }
 
   function parseBundle(text) {
@@ -100,7 +99,7 @@
         const rawName = [entry.name, rawPayload?.loadoutName, monsterNames.length ? `迷宫·${monsterNames.join("/")}` : ""]
           .find(v => typeof v === "string" && v.trim());
         const name = Core().name(rawName);
-        const payloadText = normalizeEntryPayload(rawPayload, name);
+        const payload = normalizeEntryPayload(rawPayload, name);
         return {
           entryKey: `entry-${idx}`,
           name,
@@ -108,7 +107,7 @@
           monsterNames: monsterNames.length ? monsterNames : fallbackNames,
           sourceLoadoutIds: cleanPositiveIds(entry.sourceLoadoutIds),
           sourceLoadoutNames: cleanNames(entry.sourceLoadoutNames),
-          payloadText
+          payload
         };
       });
     }
@@ -121,7 +120,7 @@
       const rawName = [data.loadoutName, data.name, monsterNames.length ? `迷宫·${monsterNames.join("/")}` : "迷宫配装"]
         .find(v => typeof v === "string" && v.trim());
       const name = Core().name(rawName);
-      const payloadText = normalizeEntryPayload(data, name);
+      const payload = normalizeEntryPayload(data, name);
       return [{
         entryKey: "entry-0",
         name,
@@ -129,7 +128,7 @@
         monsterNames,
         sourceLoadoutIds: [],
         sourceLoadoutNames: [],
-        payloadText
+        payload
       }];
     }
 
@@ -177,7 +176,7 @@
     }
     let snapshot;
     try {
-      const targetRaw = Core().importSolo(item.payloadText, nativeRaw, characterId);
+      const targetRaw = Core().importSolo(item.payload ?? item.payloadText, nativeRaw, characterId);
       snapshot = Core().snapshot(targetRaw);
     } catch (error) {
       return {
@@ -319,7 +318,7 @@
           name: entry.name,
           monsters: entry.monsters || [],
           monsterNames: target.matchedMonsterNames?.length ? target.matchedMonsterNames : (entry.monsterNames || []),
-          payloadText: entry.payloadText,
+          payload: entry.payload,
           matchReason: target.matchReason
         };
         const evalResult = evaluateItem(base, target.targetLoadoutId, {
@@ -376,7 +375,7 @@
       if (!nativeRaw || nativeRaw.actionTypeHrid !== "/action_types/combat") {
         throw Error(`方案“${item.name}”尚未选择有效的目标战斗配装。`);
       }
-      const targetRaw = Core().importSolo(item.payloadText, nativeRaw, characterId);
+      const targetRaw = Core().importSolo(item.payload ?? item.payloadText, nativeRaw, characterId);
       const snapshot = Core().snapshot(targetRaw);
       return {
         raw: nativeRaw,

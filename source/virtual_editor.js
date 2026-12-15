@@ -15,33 +15,34 @@
     feet: [4, 2], charm: [4, 5]
   };
 
-  let cachedRawKey = "", cachedParsed = null;
+  let cachedParsed = null, cachedBaseCatalog = null;
+  const cachedSprites = {};
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("storage", event => {
+      if (!event || event.key === null || event.key === "initClientData") {
+        cachedParsed = null;
+        cachedBaseCatalog = null;
+      }
+    });
+  }
   function readClientData(codec) {
+    if (cachedParsed) return cachedParsed;
     const cached = root.localStorage.getItem("initClientData");
     if (!cached) throw Error("物品目录尚未加载，请刷新游戏后重试。");
-    const key = cached.length + ":" + cached.slice(0, 24) + ":" + cached.slice(-24);
-    if (key === cachedRawKey && cachedParsed) return cachedParsed;
     let data;
     try { data = JSON.parse(cached.trimStart().startsWith("{") ? cached : codec?.decompressFromUTF16(cached)); }
     catch (_) { throw Error("物品目录无法读取，请刷新游戏后重试。"); }
     if (!data?.itemDetailMap || !data.abilityDetailMap) throw Error("物品目录不完整，请刷新游戏后重试。");
-    cachedRawKey = key;
     cachedParsed = data;
     return data;
   }
 
-  function catalog(codec, loadedSprites = {}) {
+  function catalogData(codec) {
     const data = readClientData(codec);
+    if (cachedBaseCatalog && cachedBaseCatalog.items === data.itemDetailMap) return cachedBaseCatalog;
     const multTable = data.enhancementLevelTotalBonusMultiplierTable || {};
     const levels = Object.keys(multTable).map(Number).filter(Number.isSafeInteger);
-    const sprites = { ...loadedSprites };
-    // Reuse the page's own versioned assets, on either game domain. No fixed hashes.
-    for (const use of document.querySelectorAll("svg use")) {
-      const href = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
-      const match = /(?:^|\/)(items|abilities|skills)_sprite\.[^/#]+\.svg#/.exec(href);
-      if (match) sprites[match[1]] = href.split("#")[0];
-    }
-    return {
+    cachedBaseCatalog = {
       items: data.itemDetailMap,
       abilities: data.abilityDetailMap,
       comparators: data.combatTriggerComparatorDetailMap || {},
@@ -51,9 +52,31 @@
       combatStyles: data.combatStyleDetailMap || {},
       damageTypes: data.damageTypeDetailMap || {},
       multipliers: multTable,
-      sprites,
       maxLevel: levels.length ? Math.max(...levels) : 20
     };
+    return cachedBaseCatalog;
+  }
+
+  function resolveSprites(loadedSprites = {}) {
+    for (const key of ["items", "abilities", "skills"]) {
+      if (!cachedSprites[key] && loadedSprites?.[key]) cachedSprites[key] = loadedSprites[key];
+    }
+    if ((!cachedSprites.items || !cachedSprites.abilities || !cachedSprites.skills) && typeof document !== "undefined") {
+      // Reuse the page's own versioned assets, on either game domain. No fixed hashes.
+      for (const use of document.querySelectorAll("svg use")) {
+        const href = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
+        const match = /(?:^|\/)(items|abilities|skills)_sprite\.[^/#]+\.svg#/.exec(href);
+        if (match && !cachedSprites[match[1]]) {
+          cachedSprites[match[1]] = href.split("#")[0];
+          if (cachedSprites.items && cachedSprites.abilities && cachedSprites.skills) break;
+        }
+      }
+    }
+    return { ...cachedSprites };
+  }
+
+  function catalog(codec, loadedSprites = {}) {
+    return { ...catalogData(codec), sprites: resolveSprites(loadedSprites) };
   }
   const enhanceable = detail => Array.isArray(detail?.enhancementCosts) && detail.enhancementCosts.length > 0;
   function empty() {
@@ -176,7 +199,7 @@
   function clearDraft(owner) {
     try { root.localStorage?.removeItem(draftKey(owner)); } catch (_) { /* Ignore storage errors. */ }
   }
-  app.VirtualDraft = Object.freeze({ catalog, empty, portable, share, parse, equip, enhanceable, readDraft, saveDraft, clearDraft });
+  app.VirtualDraft = Object.freeze({ readClientData, catalogData, catalog, empty, portable, share, parse, equip, enhanceable, readDraft, saveDraft, clearDraft });
 
   // Native-style hover detail tooltip for equipment, tools, abilities, food & drinks.
   const SKILL_ZH = {
@@ -426,7 +449,7 @@
   }
 
   const tooltip = (() => {
-    let box = null, currentAnchor = null, listenersBound = false;
+    let box = null, currentAnchor = null, listenersBound = false, scrollFrame = 0;
     function restoreTitle(node) {
       if (node?.dataset && Object.hasOwn(node.dataset, "mwiSavedTitle")) {
         if (node.dataset.mwiSavedTitle) node.setAttribute("title", node.dataset.mwiSavedTitle);
@@ -435,6 +458,10 @@
     }
     function hide(anchor) {
       if (anchor && currentAnchor && anchor !== currentAnchor) return;
+      if (scrollFrame && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollFrame);
+        scrollFrame = 0;
+      }
       restoreTitle(currentAnchor);
       currentAnchor = null;
       if (box) box.hidden = true;
@@ -451,13 +478,18 @@
         listenersBound = true;
         const dismiss = () => hide();
         const onScroll = () => {
-          if (!box || box.hidden) return;
-          if (currentAnchor?.isConnected && currentAnchor.matches?.(":hover")) position(box, currentAnchor);
-          else hide();
+          if (!box || box.hidden || scrollFrame) return;
+          const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : fn => setTimeout(fn, 16);
+          scrollFrame = raf(() => {
+            scrollFrame = 0;
+            if (!box || box.hidden) return;
+            if (currentAnchor?.isConnected && currentAnchor.matches?.(":hover")) position(box, currentAnchor);
+            else hide();
+          });
         };
-        root.addEventListener("scroll", onScroll, true);
-        root.addEventListener("resize", dismiss);
-        root.addEventListener("pointerdown", dismiss, true);
+        root.addEventListener("scroll", onScroll, { capture: true, passive: true });
+        root.addEventListener("resize", dismiss, { passive: true });
+        root.addEventListener("pointerdown", dismiss, { capture: true, passive: true });
       }
       return box;
     }
@@ -618,11 +650,21 @@
         };
       }
       componentDidMount() { this.alive = true; this.nameInput?.focus(); }
-      componentDidUpdate() { this.persistDraft(); }
+      componentDidUpdate() { this.schedulePersistDraft(); }
       componentWillUnmount() {
         this.alive = false;
         tooltip.hide();
+        clearTimeout(this.draftTimer);
+        this.draftTimer = null;
         this.persistDraft();
+      }
+      schedulePersistDraft() {
+        if (!this.state.dirty || this.cleared) return;
+        clearTimeout(this.draftTimer);
+        this.draftTimer = setTimeout(() => {
+          this.draftTimer = null;
+          this.persistDraft();
+        }, 250);
       }
       persistDraft() {
         if (!this.state.dirty || this.cleared) return;
@@ -647,7 +689,7 @@
       }
       requestClose = () => {
         if (this.state.dirty && !this.state.discard) this.setState({ discard: true });
-        else { this.cleared = true; tooltip.hide(); this.props.onCancel(); }
+        else { this.cleared = true; clearTimeout(this.draftTimer); this.draftTimer = null; tooltip.hide(); this.props.onCancel(); }
       };
       select(id) {
         const { kind, slot } = this.state, data = this.props.catalog;
@@ -691,6 +733,8 @@
           attemptKey = Core.stable([title, snapshot, asNew]);
           const expected = this.state.overwrite?.key === attemptKey ? this.state.overwrite.entry : null;
           this.cleared = true;
+          clearTimeout(this.draftTimer);
+          this.draftTimer = null;
           tooltip.hide();
           await this.props.onSave(title, snapshot, asNew, expected);
         } catch (error) {
@@ -708,6 +752,37 @@
       hideTip(event) {
         tooltip.hide(event?.currentTarget);
       }
+      getSlotCandidates(data, kind, slot, actionTypeHrid) {
+        const t = this.props.nativeProps?.t;
+        const cache = this.candidateCache;
+        if (cache && cache.data === data && cache.kind === kind && cache.slot === slot &&
+            cache.actionTypeHrid === actionTypeHrid && cache.t === t) {
+          return cache.entries;
+        }
+        const isAbility = kind === "ability";
+        const entries = [];
+        for (const [id, detail] of Object.entries(isAbility ? data.abilities : data.items)) {
+          if (kind === "equipment") {
+            const type = detail.equipmentDetail?.type?.split("/").pop();
+            if (type !== slot && !(slot === "main_hand" && type === "two_hand")) continue;
+          } else if (isAbility) {
+            if (Boolean(detail.isSpecialAbility) !== (slot === 1)) continue;
+          } else if (detail.categoryHrid !== "/item_categories/" + kind || !detail.consumableDetail ||
+              (actionTypeHrid && !detail.consumableDetail.usableInActionTypeMap?.[actionTypeHrid])) {
+            continue;
+          }
+          const label = this.itemName(id, isAbility);
+          entries.push({
+            id,
+            detail,
+            label,
+            search: (label + " " + (detail.name || "") + " " + id).toLowerCase()
+          });
+        }
+        entries.sort((a, b) => (a.detail.sortIndex || 0) - (b.detail.sortIndex || 0));
+        this.candidateCache = { data, kind, slot, actionTypeHrid, t, entries };
+        return entries;
+      }
       render() {
         const { raw, title, kind, slot, query, enhancement, batch, notice, busy } = this.state, data = this.props.catalog;
         const combat = raw.actionTypeHrid === "/action_types/combat";
@@ -716,16 +791,11 @@
         const canEnhanceCurrent = !current || enhanceable(data.items[current.itemHrid]);
         const enhNum = Math.max(0, Math.min(data.maxLevel, Number.isFinite(Number(enhancement)) ? Math.trunc(Number(enhancement)) : 0));
         const presets = ENHANCEMENT_PRESETS.filter(n => n <= data.maxLevel);
-        const candidates = Object.entries(kind === "ability" ? data.abilities : data.items).filter(([id, detail]) => {
-          if (kind === "equipment") {
-            const type = detail.equipmentDetail?.type?.split("/").pop();
-            if (type !== slot && !(slot === "main_hand" && type === "two_hand")) return false;
-          } else if (kind === "ability") {
-            if (Boolean(detail.isSpecialAbility) !== (slot === 1)) return false;
-          } else if (detail.categoryHrid !== "/item_categories/" + kind || !detail.consumableDetail ||
-            raw.actionTypeHrid && !detail.consumableDetail.usableInActionTypeMap?.[raw.actionTypeHrid]) return false;
-          return !query || (this.itemName(id, kind === "ability") + " " + (detail.name || "") + " " + id).toLowerCase().includes(query.trim().toLowerCase());
-        }).sort((a, b) => (a[1].sortIndex || 0) - (b[1].sortIndex || 0));
+        const slotCandidates = this.getSlotCandidates(data, kind, slot, raw.actionTypeHrid || "");
+        const normalizedQuery = query.trim().toLowerCase();
+        const candidates = normalizedQuery
+          ? slotCandidates.filter(entry => entry.search.includes(normalizedQuery))
+          : slotCandidates;
 
         const btn = (text, onClick, extra = {}) => h("button", {
           type: "button", className: "mwi-overview-button", onClick, disabled: busy, ...extra
@@ -892,7 +962,7 @@
                     onKeyDown: e => {
                       if (e.key === "Enter") {
                         e.preventDefault();
-                        if (candidates.length) this.select(candidates[0][0]);
+                        if (candidates.length) this.select(candidates[0].id);
                       } else if (e.key === "Escape" && query) {
                         e.stopPropagation();
                         this.setState({ query: "" });
@@ -901,7 +971,7 @@
                     onChange: e => this.setState({ query: e.target.value })
                   }),
                   h("div", { className: "mwi-draft-candidates", role: "group", "aria-label": `${slotLabel}可选内容` },
-                    candidates.map(([id, detail]) => {
+                    candidates.map(({ id, detail, label }) => {
                       const previewEnh = kind === "equipment" && enhanceable(detail) ? enhNum : 0;
                       return h("button", {
                         type: "button", key: id,
@@ -913,7 +983,7 @@
                         onMouseLeave: e => this.hideTip(e),
                         onFocus: e => this.showTip(e, kind, id, previewEnh),
                         onBlur: e => this.hideTip(e)
-                      }, icon(data, id, "mwi-draft-candidate-icon"), h("span", null, this.itemName(id, kind === "ability")));
+                      }, icon(data, id, "mwi-draft-candidate-icon"), h("span", null, label));
                     }),
                     !candidates.length && h("p", { className: "mwi-virtual-empty" }, "没有匹配的物品")))),
 

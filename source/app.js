@@ -6,15 +6,39 @@
   app.started = true;
   const { Core, Adapter, Store } = app;
   const css = "__SCENE_CSS__";
+  const MARKER_CSS = [
+    "* { box-sizing: border-box; }",
+    ':host([data-mwi-scene-marker]) { display: block; width: 100%; max-width: 100%; margin-top: 4px; color: #ffe09c; font: 11px/1.36 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }',
+    ".target-markers { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; overflow-wrap: anywhere; }",
+    ".target-value { display: block; padding: 1px 3px; border-radius: 3px; background: rgba(255, 190, 79, 0.16); color: #ffe3a8; font-weight: 600; }",
+    ".target-ability { background: #ffd06a; color: #221a0a; font-weight: 700; }",
+    ".target-condition { padding: 1px 3px; color: #c5e6ff; cursor: default; }"
+  ].join("\n");
+  let markerSheet = null;
+  function attachMarkerStyle(shadow) {
+    if ("adoptedStyleSheets" in shadow && typeof CSSStyleSheet === "function") {
+      try {
+        if (!markerSheet) { markerSheet = new CSSStyleSheet(); markerSheet.replaceSync(MARKER_CSS); }
+        shadow.adoptedStyleSheets = [markerSheet];
+        return;
+      } catch (_) { /* Fallback to inline style element. */ }
+    }
+    shadow.append(el("style", MARKER_CSS));
+  }
   let mounted = null, context = null, rows = [], selectedId = null, busy = false, undo = null, confirmation = null;
   let last = "", loading = 0, failure = "", highlighted = [], highlightedSlots = [], comparingSetup = null, unresolved = [];
   const markers = new Map(), pickerGuides = new Map();
   let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
   let cachedDiffKey = "", cachedPlan = null, cachedItemMap = null, cachedAbilityMap = null, pickerFrame = 0;
-  let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null;
+  let lastPanel = null, lastRawRef = null, lastRawJson = "", lastCharacterId = 0;
+  let lastRenderedPlan = null, lastRenderedKey = "", lastMissing = 0;
+  let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null, simCopyTimer = null;
   const pickerSelector = '[class*="AbilitySlot_availableAbilities__"], [class*="ItemSelector_itemList__"], [class*="CombatTriggersSetting_combatTriggersEditMenu__"], ul[role="listbox"]';
-  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-loadout-scenes") : null;
+  let channel = null;
+  if (typeof BroadcastChannel === "function") {
+    try { channel = new BroadcastChannel("mwi-layu-loadout-scenes"); } catch (_) { channel = null; }
+  }
 
   function el(tag, text, attrs = {}) {
     const node = document.createElement(tag);
@@ -80,6 +104,13 @@
     pickerGuides.clear();
     for (const { host } of markers.values()) host.remove();
     markers.clear();
+    lastRenderedPlan = null;
+    lastRenderedKey = "";
+    lastMissing = 0;
+  }
+  function hasDisconnectedMarker() {
+    for (const marker of markers.values()) if (!marker.host.isConnected) return true;
+    return false;
   }
   function clearPendingApply() {
     pendingApply = null;
@@ -89,6 +120,7 @@
   function detach() {
     loading++;
     clearTimeout(messageTimer);
+    clearTimeout(simCopyTimer); simCopyTimer = null;
     clearPendingApply();
     clearHighlights();
     mounted?.host.remove();
@@ -97,6 +129,10 @@
     rows = [];
     selectedId = null;
     last = "";
+    lastPanel = null;
+    lastRawRef = null;
+    lastRawJson = "";
+    lastCharacterId = 0;
     undo = null;
     confirmation = null;
     diffOpen = false;
@@ -307,7 +343,7 @@
   function planOptions(ctx) {
     const catalog = app.Overview?.clientData?.() || null;
     return {
-      itemDetails: catalog?.items || app.Overview?.itemDetails?.() || null,
+      itemDetails: catalog?.items || null,
       abilityDetails: catalog?.abilities || null,
       comparatorDetails: catalog?.comparators || null,
       characterItemMap: ctx.props?.characterItemMap instanceof Map ? ctx.props.characterItemMap : null,
@@ -1009,7 +1045,6 @@
       simulatorResult.hidden = true;
       for (const btn of simulatorTargetButtons) btn.setAttribute("aria-pressed", "false");
     }
-    let simCopyTimer = null;
     const simulatorCopy = button("复制内容", () => run(async () => {
       if (!generatedSimulator) return;
       try {
@@ -1136,15 +1171,17 @@
     reload();
   }
 
-  function syncTargets(changes) {
+  function syncTargets(changes, targetMap = null) {
     const targets = new Set(), slotTargets = new Set(), groups = new Map();
     unresolved = [];
     for (const change of changes) {
-      const destination = Adapter.target(context, change);
+      const destination = targetMap ? targetMap.get(change) : Adapter.target(context, change);
       if (!destination) { unresolved.push(change); continue; }
       targets.add(destination);
       destination.setAttribute("data-mwi-scene-change", change.kind);
-      let slot = Adapter.target(context, { ...change, kind: change.kind.replace(/_trigger$/, "") });
+      let slot = change.kind.endsWith("_trigger")
+        ? Adapter.target(context, { ...change, kind: change.kind.slice(0, -8) })
+        : destination;
       if (change.kind === "setting") slot = slot?.closest('[class*="LoadoutsPanel_metadata__"]') || slot;
       if (slot?.matches("label")) slot = slot.parentElement;
       if (!slot) continue;
@@ -1172,7 +1209,8 @@
       if (!marker) {
         const host = el("span", null, { "data-mwi-scene-marker": "" }), shadow = host.attachShadow({ mode: "open" });
         const content = el("div", null, { class: "target-markers" });
-        shadow.append(el("style", css), content);
+        attachMarkerStyle(shadow);
+        shadow.append(content);
         for (const type of ["click", "dblclick", "pointerdown", "keydown"]) host.addEventListener(type, event => event.stopPropagation());
         slot.append(host);
         marker = { host, content, key: null };
@@ -1303,9 +1341,9 @@
     ui.activeScene.hidden = !row && !failure;
     ui.activeActions.hidden = !row || Boolean(failure);
     ui.stopDirect.hidden = !row;
-    ui.list.replaceChildren();
 
     if (failure) {
+      ui.list.replaceChildren();
       clearHighlights();
       ui.applyBar.hidden = true;
       ui.activeName.textContent = row ? row.name : "读取异常";
@@ -1319,6 +1357,7 @@
       return;
     }
     if (!row) {
+      ui.list.replaceChildren();
       clearHighlights();
       ui.applyBar.hidden = true;
       ui.summary.textContent = "";
@@ -1330,6 +1369,7 @@
     let plan;
     try { plan = currentPlan(context, row); }
     catch (error) {
+      ui.list.replaceChildren();
       clearHighlights();
       ui.applyBar.hidden = true;
       message(error.message, true);
@@ -1343,8 +1383,18 @@
     }
 
     const changes = plan.changes;
-    const blockedByChange = new Map(plan.blockedSteps.map(step => [step.change, step.blockedReason]));
-    const missing = changes.filter(change => !Adapter.target(context, change)).length;
+    const renderDiffKey = `${cachedDiffKey}|${context.scope}|${row.id}|${row.name}`;
+    const reuseRenderedDiff = lastRenderedPlan === plan && lastRenderedKey === renderDiffKey;
+    let targetMap = null, missing = lastMissing;
+    if (!reuseRenderedDiff) {
+      targetMap = new Map();
+      missing = 0;
+      for (const change of changes) {
+        const dest = Adapter.target(context, change);
+        targetMap.set(change, dest);
+        if (!dest) missing++;
+      }
+    }
     ui.activeName.textContent = row.name;
     ui.activeSep.hidden = false;
     ui.summary.textContent = changes.length ? `${changes.length} 项差异${missing ? ` · ${missing} 项未定位` : ""}` : "配装已一致";
@@ -1380,60 +1430,113 @@
       }
     }
 
-    for (const change of changes) {
-      const li = el("li", null, { tabindex: "-1" }), title = el("div", null, { class: "change-title" });
-      title.append(el("strong", change.label));
-      const blockedReason = blockedByChange.get(change);
-      if (blockedReason) title.append(el("span", blockedReason, { class: "blocked-tag" }));
-      const destination = Adapter.target(context, change);
-      if (destination) title.append(button("定位", () => {
-        destination.scrollIntoView({ block: "center", behavior: "instant" });
-        destination.removeAttribute("data-mwi-scene-pulse");
-        void destination.offsetWidth;
-        destination.setAttribute("data-mwi-scene-pulse", "");
-      }, { "aria-label": `定位${change.label}` }));
-      else title.append(el("span", "未定位", { class: "unlocated-tag" }));
-      const values = el("div", null, { class: "values" });
-      const fromText = Adapter.describe(context, change, change.from);
-      const toText = Adapter.describe(context, change, change.to);
-      values.append(
-        el("div", fromText, { class: "current", "aria-label": `当前：${fromText}` }),
-        el("span", "→", { class: "arrow", "aria-hidden": "true" }),
-        el("div", toText, { class: "goal", "aria-label": `目标：${toText}` })
-      );
-      li.append(title, values);
-      if (change.kind.endsWith("_trigger")) {
-        const details = el("details", null);
-        details.append(el("summary", "完整数据"), el("pre", JSON.stringify({ current: change.from, target: change.to }, null, 2)));
-        li.append(details);
+    if (!reuseRenderedDiff) {
+      const blockedByChange = new Map(plan.blockedSteps.map(step => [step.change, step.blockedReason]));
+      ui.list.replaceChildren();
+      for (const change of changes) {
+        const li = el("li", null, { tabindex: "-1" }), title = el("div", null, { class: "change-title" });
+        title.append(el("strong", change.label));
+        const blockedReason = blockedByChange.get(change);
+        if (blockedReason) title.append(el("span", blockedReason, { class: "blocked-tag" }));
+        const destination = targetMap.get(change);
+        if (destination) title.append(button("定位", () => {
+          destination.scrollIntoView({ block: "center", behavior: "instant" });
+          destination.removeAttribute("data-mwi-scene-pulse");
+          void destination.offsetWidth;
+          destination.setAttribute("data-mwi-scene-pulse", "");
+        }, { "aria-label": `定位${change.label}` }));
+        else title.append(el("span", "未定位", { class: "unlocated-tag" }));
+        const values = el("div", null, { class: "values" });
+        const fromText = Adapter.describe(context, change, change.from);
+        const toText = Adapter.describe(context, change, change.to);
+        values.append(
+          el("div", fromText, { class: "current", "aria-label": `当前：${fromText}` }),
+          el("span", "→", { class: "arrow", "aria-hidden": "true" }),
+          el("div", toText, { class: "goal", "aria-label": `目标：${toText}` })
+        );
+        li.append(title, values);
+        if (change.kind.endsWith("_trigger")) {
+          const details = el("details", null);
+          details.append(el("summary", "完整数据"), el("pre", JSON.stringify({ current: change.from, target: change.to }, null, 2)));
+          li.append(details);
+        }
+        ui.list.append(li);
       }
-      ui.list.append(li);
-    }
 
-    if (!changes.length) setDiffOpen(false);
-    else if (missing) setDiffOpen(true);
-    else setDiffOpen(diffOpen);
-    syncTargets(changes);
-    syncPicker();
+      if (!changes.length) setDiffOpen(false);
+      else if (missing) setDiffOpen(true);
+      else setDiffOpen(diffOpen);
+      syncTargets(changes, targetMap);
+      lastRenderedPlan = plan;
+      lastRenderedKey = renderDiffKey;
+      lastMissing = missing;
+      syncPicker();
+    } else {
+      if (!changes.length) setDiffOpen(false);
+      else if (missing) setDiffOpen(true);
+      else setDiffOpen(diffOpen);
+    }
+  }
+
+  function safeRawJson(raw) {
+    try { return JSON.stringify(raw); } catch (_) { return ""; }
+  }
+  function canSkipTick() {
+    if (!mounted || !context || failure || !mounted.host.isConnected || pendingApply) return false;
+    const panel = lastPanel, ctrl = context.controller;
+    if (!panel || !ctrl || !lastRawRef || !panel.isConnected || panel.closest("[hidden]") || !panel.getClientRects().length ||
+        !context.details.isConnected || !context.setup.isConnected || context.details.closest("[hidden]")) return false;
+    const props = ctrl.props;
+    if (!props || props.characterInfo?.characterID !== lastCharacterId) return false;
+    if (context.overview) {
+      if (!app.Overview.hasActiveScene?.() || ctrl.state?.selectedCharacterLoadoutId !== null ||
+          !context.sceneMount?.isConnected || !panel.contains(context.details)) return false;
+    } else {
+      if (app.Overview.hasActiveScene?.() || ctrl.state?.selectedCharacterLoadoutId !== context.raw.id ||
+          context.details.closest("[data-mwi-loadout-overview]")) return false;
+    }
+    const rawRef = props.characterLoadoutDict?.[context.raw.id];
+    if (!rawRef || rawRef !== lastRawRef) return false;
+    if (safeRawJson(rawRef) !== lastRawJson) return false;
+    if (selected() && (props.characterItemMap !== cachedItemMap || props.characterAbilityMap !== cachedAbilityMap)) return false;
+    if (highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
+        highlightedSlots.some(node => !node.isConnected) || hasDisconnectedMarker() ||
+        unresolved.some(change => Adapter.target(context, change))) return false;
+    context.props = props;
+    return true;
   }
 
   function tick() {
     if (document.hidden) return;
     app.Overview.sync();
+    if (canSkipTick()) {
+      syncPicker();
+      return;
+    }
     try {
       const ctx = Adapter.current();
       if (!ctx) { if (mounted) detach(); return; }
       const recovered = Boolean(failure);
       failure = "";
       document.querySelector("#mwi-loadout-scenes-unavailable")?.remove();
+      const rawRef = ctx.rawRef ?? ctx.props?.characterLoadoutDict?.[ctx.raw.id] ?? null;
+      const charId = ctx.characterId ?? ctx.props?.characterInfo?.characterID ?? 0;
       if (!mounted || context.scope !== ctx.scope || context.details !== ctx.details || !mounted.host.isConnected) {
         detach();
         mount(ctx);
         last = Core.stable(ctx.raw);
+        lastPanel = ctx.panel;
+        lastRawRef = rawRef;
+        lastRawJson = rawRef ? safeRawJson(rawRef) : "";
+        lastCharacterId = charId;
         return;
       }
       const fingerprint = Core.stable(ctx.raw);
       context = ctx;
+      lastPanel = ctx.panel;
+      lastRawRef = rawRef;
+      lastRawJson = rawRef ? safeRawJson(rawRef) : "";
+      lastCharacterId = charId;
       if (pendingApply && (pendingApply.scope !== ctx.scope || pendingApply.fingerprint !== fingerprint)) {
         clearPendingApply();
       }
@@ -1441,9 +1544,10 @@
           (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap)) ||
           highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
-          [...markers.values()].some(marker => !marker.host.isConnected) || unresolved.some(change => Adapter.target(ctx, change))) {
+          hasDisconnectedMarker() || unresolved.some(change => Adapter.target(ctx, change))) {
         last = fingerprint;
         cachedDiffKey = "";
+        lastRenderedPlan = null;
         render();
         if (recovered) message("");
       }
@@ -1502,29 +1606,67 @@
     document.head.append(style);
     const panelSelector = '[class*="LoadoutsPanel_loadoutsPanel__"]';
     const ownedSelector = '.mwi-overview-scene-count, [data-mwi-overview-status], #mwi-loadout-scenes-host, #mwi-loadout-scenes-unavailable, [data-mwi-scene-marker], [data-mwi-picker-guide], [data-mwi-trigger-guide]';
-    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "style", "class"] };
-    const observer = new MutationObserver(records => {
-      const relevant = records.some(record => {
-        const target = record.target;
-        if (target.nodeType !== 1 || target.closest(ownedSelector)) return false;
-        if (record.type === "attributes") return Boolean(target.closest(panelSelector) || target.querySelector(panelSelector));
-        const nodes = [...record.addedNodes, ...record.removedNodes].filter(node =>
-          node.nodeType !== 1 || !node.matches(ownedSelector));
-        return nodes.length && (target.closest(panelSelector) || nodes.some(node => node.nodeType === 1 &&
-          (node.matches(panelSelector) || node.querySelector(panelSelector))));
+    const observeRoot = document.getElementById("root") || document.body;
+    const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "class"] };
+    let cachedPanel = document.querySelector(panelSelector);
+    let tickFrame = 0;
+    const scheduleTick = () => {
+      if (tickFrame || document.hidden) return;
+      tickFrame = requestAnimationFrame(() => {
+        tickFrame = 0;
+        tick();
       });
-      if (!relevant) { schedulePickerSync(); return; }
-      observer.disconnect();
-      try { tick(); } finally { observer.observe(document.documentElement, options); }
+    };
+    const isRelevantMutation = records => {
+      if (cachedPanel && !cachedPanel.isConnected) {
+        cachedPanel = null;
+        return true;
+      }
+      const panel = cachedPanel;
+      for (const record of records) {
+        const target = record.target;
+        if (target.nodeType !== 1 || target.closest(ownedSelector)) continue;
+        if (panel) {
+          if (record.type === "attributes") {
+            if (panel.contains(target) || target.contains(panel)) return true;
+            continue;
+          }
+          if (panel.contains(target)) {
+            for (const list of [record.addedNodes, record.removedNodes]) {
+              for (const node of list) {
+                if (node.nodeType !== 1 || !node.matches(ownedSelector)) return true;
+              }
+            }
+          }
+          continue;
+        }
+        if (record.type !== "childList") continue;
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1 || node.matches(ownedSelector)) continue;
+          const found = node.matches(panelSelector) ? node : node.querySelector(panelSelector);
+          if (found) { cachedPanel = found; return true; }
+        }
+      }
+      return false;
+    };
+    const observer = new MutationObserver(records => {
+      if (document.hidden) return;
+      if (isRelevantMutation(records)) scheduleTick();
+      else schedulePickerSync();
     });
     tick();
-    observer.observe(document.documentElement, options);
+    observer.observe(observeRoot, options);
     setInterval(tick, 650);
     channel?.addEventListener("message", event => { if (event.data?.scope === context?.scope) reload(); });
     document.addEventListener("input", event => {
       if (event.target?.closest?.('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]')) schedulePickerSync();
     }, true);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) { tick(); reload(); } });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      const prevHost = mounted?.host, prevLoading = loading;
+      tick();
+      if (mounted && mounted.host === prevHost && loading === prevLoading) reload();
+    });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

@@ -38,7 +38,6 @@ const body = ["scene_core.js", "game_adapter.js", "scene_store.js", "labyrinth_b
 }).join("\n");
 const runtime = "// MWI_COMBAT_LOADOUT_ARCHIVE_RUNTIME\n" + body;
 const output = header + runtime;
-new vm.Script(output);
 const loaderHeader = header
   .replace(/^\/\/ @(?:updateURL|downloadURL).*\n/gm, "")
   .replace("// @name         配装助手", "// @name         A配装助手 开发加载器")

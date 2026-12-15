@@ -76,10 +76,11 @@
     const props = controller.props, id = controller.state.selectedCharacterLoadoutId;
     const characterId = props.characterInfo?.characterID;
     if (!Number.isSafeInteger(characterId) || characterId <= 0) throw Error("无法确认当前角色，已停止保存。");
-    const raw = app.Core.validate(props.characterLoadoutDict[id]);
+    const rawRef = props.characterLoadoutDict[id];
+    const raw = app.Core.validate(rawRef);
     if (raw.id !== id) throw Error("原生配装选择尚未同步，请稍后重试。");
     const owner = `${location.origin}|${characterId}`, scope = `${owner}|${raw.id}`;
-    return { raw, owner, scope, panel, details, setup, props };
+    return { raw, rawRef, controller, characterId, owner, scope, panel, details, setup, props };
   }
   function translate(ctx, group, hrid) {
     if (!hrid) return "空槽";
@@ -211,7 +212,7 @@
   function inspectTriggerMenus(ctx, changes, scope, scopeFiber, targets, prefilled, filters, guides) {
     const menus = [...document.querySelectorAll('[class*="CombatTriggersSetting_combatTriggersEditMenu__"]')].filter(visible);
     if (!menus.length) return;
-    const listboxes = [...document.querySelectorAll('ul[role="listbox"]')].filter(visible);
+    let listboxes = null;
     for (const editMenu of menus) {
       const path = pickerPath(scopeFiber, editMenu);
       if (!path) continue;
@@ -336,34 +337,37 @@
         const saveBtn = [...editMenu.children].find(node => node.tagName === "BUTTON" && !node.disabled);
         if (saveBtn) targets.push(saveBtn);
       }
-      for (const listbox of listboxes) {
-        let rowIdx = -1, field = null;
-        if (openSelectTarget.row >= 0 && openSelectTarget.field &&
-            openSelectTarget.controls?.split(/\s+/).some(id => id && (listbox.id === id || document.getElementById(id)?.contains(listbox)))) {
-          rowIdx = openSelectTarget.row;
-          field = openSelectTarget.field;
-        } else {
-          const lbPath = pickerPath(editMenuFiber, listbox);
-          if (lbPath) {
-            const lbAncestors = new Set(lbPath.map(f => f.stateNode));
-            for (let i = 0; i < rowEls.length && rowIdx < 0; i++) {
-              const inputsWrap = rowEls[i]?.querySelector('[class*="CombatTriggersSetting_inputs__"]');
-              const controls = inputsWrap ? [...inputsWrap.children] : [];
-              for (let cIdx = 0; cIdx < 3; cIdx++) {
-                if (controls[cIdx] && lbAncestors.has(controls[cIdx])) {
-                  rowIdx = i;
-                  field = triggerFieldOrder[cIdx];
-                  break;
+      if (openSelectTarget.row >= 0) {
+        if (!listboxes) listboxes = [...document.querySelectorAll('ul[role="listbox"]')].filter(visible);
+        for (const listbox of listboxes) {
+          let rowIdx = -1, field = null;
+          if (openSelectTarget.field &&
+              openSelectTarget.controls?.split(/\s+/).some(id => id && (listbox.id === id || document.getElementById(id)?.contains(listbox)))) {
+            rowIdx = openSelectTarget.row;
+            field = openSelectTarget.field;
+          } else {
+            const lbPath = pickerPath(editMenuFiber, listbox);
+            if (lbPath) {
+              const lbAncestors = new Set(lbPath.map(f => f.stateNode));
+              for (let i = 0; i < rowEls.length && rowIdx < 0; i++) {
+                const inputsWrap = rowEls[i]?.querySelector('[class*="CombatTriggersSetting_inputs__"]');
+                const controls = inputsWrap ? [...inputsWrap.children] : [];
+                for (let cIdx = 0; cIdx < 3; cIdx++) {
+                  if (controls[cIdx] && lbAncestors.has(controls[cIdx])) {
+                    rowIdx = i;
+                    field = triggerFieldOrder[cIdx];
+                    break;
+                  }
                 }
               }
             }
           }
-        }
-        if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field] &&
-            effectiveTriggers[rowIdx]?.[field] !== targetTriggers[rowIdx][field]) {
-          const tgtVal = targetTriggers[rowIdx][field];
-          const option = findOptionByValue(listbox, tgtVal);
-          filters.set(listbox, option ? [option] : []);
+          if (rowIdx >= 0 && field && targetTriggers[rowIdx]?.[field] &&
+              effectiveTriggers[rowIdx]?.[field] !== targetTriggers[rowIdx][field]) {
+            const tgtVal = targetTriggers[rowIdx][field];
+            const option = findOptionByValue(listbox, tgtVal);
+            filters.set(listbox, option ? [option] : []);
+          }
         }
       }
       guides.push({
@@ -451,20 +455,22 @@
         // large pickers (100+ items) never starve early options, and retain each
         // choice's exclusive component wrappers strictly below listFiber.
         const choiceSet = new Set(list.children), hosts = new Map(), wrapperUse = new Map();
-        const queue = listFiber?.child ? [{ fiber: listFiber.child, wrappers: [] }] : [], visited = new Set();
+        const queue = listFiber?.child ? [{ fiber: listFiber.child, wrappers: null }] : [], visited = new Set();
         for (let count = 0; queue.length && count < 30000; count++) {
           const { fiber, wrappers } = queue.pop(); if (!fiber || visited.has(fiber)) continue; visited.add(fiber);
           if (fiber.sibling) queue.push({ fiber: fiber.sibling, wrappers });
           if (fiber.stateNode?.nodeType === 1) {
             if (choiceSet.has(fiber.stateNode)) {
               hosts.set(fiber.stateNode, { fiber, wrappers });
-              for (const wrapper of wrappers) wrapperUse.set(wrapper, (wrapperUse.get(wrapper) || 0) + 1);
+              for (let node = wrappers; node; node = node.prev) {
+                wrapperUse.set(node.fiber, (wrapperUse.get(node.fiber) || 0) + 1);
+              }
               continue;
             }
             if (fiber.stateNode.namespaceURI === "http://www.w3.org/2000/svg") continue;
           }
           if (fiber.child) {
-            const nextWrappers = fiber.stateNode?.nodeType === 1 ? wrappers : [...wrappers, fiber];
+            const nextWrappers = fiber.stateNode?.nodeType === 1 ? wrappers : { fiber, prev: wrappers };
             queue.push({ fiber: fiber.child, wrappers: nextWrappers });
           }
         }
@@ -474,7 +480,8 @@
           const entry = hosts.get(choice);
           let match = false;
           if (entry) {
-            for (const wrapper of entry.wrappers) {
+            for (let node = entry.wrappers; node; node = node.prev) {
+              const wrapper = node.fiber;
               if (multi && (wrapperUse.get(wrapper) || 0) > 1) continue;
               if (matchesChoice(wrapper.memoizedProps || wrapper.stateNode?.props, ability, change, itemTarget)) {
                 match = true; break;
@@ -544,17 +551,21 @@
     }
     return contexts;
   }
-  function characterContext() {
-    let character;
+  function findGamePageState() {
     const host = document.querySelector('[class*="GamePage_gamePage"]');
     let fiber = host && hostFiber(host);
     for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
       const state = fiber.stateNode?.state;
-      if (state?.characterItemMap && state.character) {
-        if (state.isLoading || state.isFullDisconnected) return null;
-        character = state.character.id;
-        break;
-      }
+      if (state?.characterItemMap && state.character) return state;
+    }
+    return null;
+  }
+  function characterContext() {
+    let character;
+    const state = findGamePageState();
+    if (state) {
+      if (state.isLoading || state.isFullDisconnected) return null;
+      character = state.character.id;
     }
     if (!character) {
       const panel = visibleLoadoutPanel();
@@ -565,16 +576,9 @@
   }
   function gamePageState(expected) {
     if (!Number.isSafeInteger(expected) || expected <= 0) return null;
-    const host = document.querySelector('[class*="GamePage_gamePage"]');
-    let fiber = host && hostFiber(host);
-    for (let depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
-      const state = fiber.stateNode?.state;
-      if (state?.characterItemMap && state.character) {
-        if (state.isLoading || state.isFullDisconnected || state.character.id !== expected) return null;
-        return state;
-      }
-    }
-    return null;
+    const state = findGamePageState();
+    if (!state || state.isLoading || state.isFullDisconnected || state.character.id !== expected) return null;
+    return state;
   }
   function currentCharacterName(ctx) {
     const state = gamePageState(ctx?.props?.characterInfo?.characterID);

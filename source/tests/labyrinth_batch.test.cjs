@@ -207,3 +207,46 @@ test("planMatches expands multi-monster scheme across native bindings, strictly 
   assert.equal(afterC[0].name, "迷宫·海妖");
   assert.equal(afterC[0].snapshot.raw.loadoutTag, "【迷宫】");
 });
+
+test("scene_store upgrades v1 to v2 with owner index and queries by owner index", async () => {
+  const indexes = new Set(["scope"]);
+  const queriedIndexes = [];
+  const rows = [
+    { id: "1", owner: "https://milkywayidle.com|71", scope: "https://milkywayidle.com|71|11", parentId: 11, name: "甲", removedAt: null },
+    { id: "2", owner: "https://milkywayidle.com|72", scope: "https://milkywayidle.com|72|11", parentId: 11, name: "乙", removedAt: null }
+  ];
+  let openedVersion = 0;
+  const storeApi = {
+    indexNames: { contains: name => indexes.has(name) },
+    createIndex: name => indexes.add(name),
+    index: name => ({
+      getAll: key => {
+        queriedIndexes.push([name, key]);
+        const req = { result: rows.filter(r => r[name] === key) };
+        queueMicrotask(() => { req.onsuccess(); tx.oncomplete(); });
+        return req;
+      }
+    })
+  };
+  let tx;
+  const db = {
+    objectStoreNames: { contains: name => name === "scenes" },
+    transaction: () => { tx = { oncomplete() {}, objectStore: () => storeApi }; return tx; }
+  };
+  const indexedDB = {
+    open(_name, version) {
+      openedVersion = version;
+      const req = { result: db, transaction: { objectStore: () => storeApi } };
+      queueMicrotask(() => { req.onupgradeneeded(); req.onsuccess(); });
+      return req;
+    }
+  };
+  const ctx = { MWILoadoutScenes: { Core }, indexedDB, location: { origin: "https://milkywayidle.com" }, crypto: { randomUUID } };
+  vm.runInNewContext(fs.readFileSync(require.resolve("../scene_store.js"), "utf8"), ctx);
+  const counts = await ctx.MWILoadoutScenes.Store.counts("https://milkywayidle.com|71");
+  assert.equal(openedVersion, 2);
+  assert.equal(indexes.has("owner"), true);
+  assert.deepEqual(queriedIndexes, [["owner", "https://milkywayidle.com|71"]]);
+  assert.equal(counts.get(11), 1);
+  assert.equal(counts.size, 1);
+});

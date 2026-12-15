@@ -106,3 +106,12 @@ test("missing character or stale action state never reads, saves or restores a p
   h.props.characterInfo.characterID = 71; h.props.actionDetail = { ...h.props.actionDetail, hrid: "/actions/pear" };
   h.choose(0); assert.deepEqual([...h.data], saved);
 });
+test("hidden document skips action memory tick", () => {
+  const h = harness();
+  h.context.document.hidden = true;
+  h.tick();
+  assert.equal(h.controller.setState, h.original);
+  h.context.document.hidden = false;
+  h.tick();
+  assert.notEqual(h.controller.setState, h.original);
+});

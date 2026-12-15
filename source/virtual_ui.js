@@ -288,17 +288,35 @@
         }
       }
       fail(error) { if (this.alive) this.setState({ notice: error.message, noticeError: true, loading: false }); }
-      reload = async () => {
-        const entries = await app.Virtual.list(this.props.owner);
-        if (this.alive) {
-          const signature = JSON.stringify(entries);
-          if (signature !== this.signature) {
-            this.signature = signature;
-            this.setState({ entries, loading: false });
-          } else if (this.state.loading) {
-            this.setState({ loading: false });
-          }
+      reload = () => {
+        if (this.reloadPromise) {
+          if (this.reloadStarted) this.reloadAgain = true;
+          return this.reloadPromise;
         }
+        this.reloadStarted = false;
+        this.reloadAgain = false;
+        this.reloadPromise = Promise.resolve().then(async () => {
+          try {
+            do {
+              this.reloadStarted = true;
+              this.reloadAgain = false;
+              const entries = await app.Virtual.list(this.props.owner);
+              if (!this.alive) return;
+              const signature = JSON.stringify(entries);
+              if (signature !== this.signature) {
+                this.signature = signature;
+                this.setState({ entries, loading: false });
+              } else if (this.state.loading) {
+                this.setState({ loading: false });
+              }
+            } while (this.reloadAgain && this.alive);
+          } finally {
+            this.reloadPromise = null;
+            this.reloadStarted = false;
+            this.reloadAgain = false;
+          }
+        });
+        return this.reloadPromise;
       };
       edit = (entry = null, scene = null, draft = null) => {
         if (this.state.editor) {

@@ -3,7 +3,10 @@
   const app = root.MWILoadoutScenes;
   let opening;
   const listeners = new Set();
-  const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("mwi-layu-virtual-loadouts") : null;
+  let channel = null;
+  if (typeof BroadcastChannel === "function") {
+    try { channel = new BroadcastChannel("mwi-layu-virtual-loadouts"); } catch (_) { channel = null; }
+  }
   channel?.addEventListener("message", event => emitChange(event.data));
   function watch(fn) {
     listeners.add(fn);
@@ -182,16 +185,29 @@
       catch (_) { return app.Core.stable(scene.snapshot); }
     };
     return transaction(scope, "readwrite", (rows, store) => {
-      const existing = [...rows], additions = [], updates = [], conflicts = [], names = new Set();
+      const boards = new Set(), byName = new Map();
+      for (const row of rows) {
+        if (row.board) boards.add(row.board);
+        else {
+          const rowName = row.scenes[0]?.name;
+          if (rowName !== undefined) {
+            let list = byName.get(rowName);
+            if (!list) { list = []; byName.set(rowName, list); }
+            list.push(row);
+          }
+        }
+      }
+      const additions = [], updates = [], conflicts = [], names = new Set();
       let added = 0, skipped = 0;
       for (const item of parsed) {
         if (item.board) {
-          if (existing.some(row => row.board === item.board)) { skipped++; continue; }
+          if (boards.has(item.board)) { skipped++; continue; }
+          boards.add(item.board);
         } else {
           const name = item.scenes[0].name;
           if (names.has(name)) throw Error("备份中有重复名称，请先区分名称再导入。");
           names.add(name);
-          const matches = rows.filter(row => !row.board && row.scenes[0]?.name === name);
+          const matches = byName.get(name) || [];
           const replacements = matches.map(row => ({
             ...row.scenes[0], snapshot: mergeImportedSnapshot(item.scenes[0].snapshot, row.scenes[0])
           }));
@@ -206,7 +222,6 @@
           }
         }
         additions.push(item);
-        existing.push(item);
         added++;
       }
       const signature = list => app.Core.stable(list.map(row => [row.key, row.token, row.scenes]).sort((a, b) => a[0].localeCompare(b[0])));
@@ -245,8 +260,10 @@
     const ctx = { owner: scopeOwner, scope: scopeOwner + "|" + raw.id, raw: app.Core.preserveLabyrinthSlots(rebound, raw) };
     const row = await app.Store.create(ctx, title);
     if (typeof BroadcastChannel === "function") {
-      const channel = new BroadcastChannel("mwi-layu-loadout-scenes");
-      channel.postMessage({ scope: ctx.scope }); channel.close();
+      try {
+        const ch = new BroadcastChannel("mwi-layu-loadout-scenes");
+        ch.postMessage({ scope: ctx.scope }); ch.close();
+      } catch (_) { /* BroadcastChannel is optional. */ }
     }
     return row;
   }

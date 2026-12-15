@@ -29,11 +29,12 @@
       details = element.querySelector('[class*="LoadoutsPanel_details__"]'),
       setup = element.querySelector('[class*="LoadoutsPanel_setup__"]');
     if (!sceneMount || !details || !setup || !element.getClientRects().length) return null;
-    const raw = app.Core.validate(props.characterLoadoutDict[id]);
+    const rawRef = props.characterLoadoutDict[id];
+    const raw = app.Core.validate(rawRef);
     if (raw.id !== id) throw Error("配装数据已变化，请重新打开这张卡片的子方案。");
     const owner = `${root.location?.origin || ""}|${characterId}`;
     return {
-      raw, owner, scope: `${owner}|${id}`, panel, details, setup, props, sceneMount,
+      raw, rawRef, controller, characterId, owner, scope: `${owner}|${id}`, panel, details, setup, props, sceneMount,
       overview: true,
       closeOverviewScenes: () => {
         if (!activeScene || activeScene.controller !== controller || activeScene.owner !== characterId || activeScene.id !== id) return;
@@ -90,19 +91,46 @@
     return runtime;
   }
 
-  function readRequirements(codec) {
-    const requirements = new Map();
+  let fallbackParsed = null, reqSourceItems = null, cachedRequirements = null;
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("storage", event => {
+      if (!event || event.key === null || event.key === "initClientData") {
+        fallbackParsed = null;
+        reqSourceItems = null;
+        cachedRequirements = null;
+      }
+    });
+  }
+
+  function getParsedClientData(codec) {
+    if (app.VirtualDraft?.readClientData) {
+      try { return app.VirtualDraft.readClientData(codec); } catch (_) { return null; }
+    }
+    if (fallbackParsed) return fallbackParsed;
     try {
       const raw = root.localStorage.getItem("initClientData");
-      if (!raw) return requirements;
+      if (!raw) return null;
       const text = raw.trimStart().startsWith("{") ? raw : codec?.decompressFromUTF16(raw);
-      if (!text) return requirements;
-      for (const [hrid, detail] of Object.entries(JSON.parse(text).itemDetailMap || {})) {
+      if (!text) return null;
+      fallbackParsed = JSON.parse(text);
+      return fallbackParsed;
+    } catch (_) { return null; }
+  }
+
+  function readRequirements(codec) {
+    const items = getParsedClientData(codec)?.itemDetailMap;
+    if (!items) return new Map();
+    if (items === reqSourceItems && cachedRequirements) return cachedRequirements;
+    const requirements = new Map();
+    try {
+      for (const [hrid, detail] of Object.entries(items)) {
         const levels = detail?.equipmentDetail?.levelRequirements;
         if (!Array.isArray(levels)) continue;
         const maximum = levels.reduce((max, entry) => Number.isSafeInteger(entry?.level) ? Math.max(max, entry.level) : max, 0);
         if (maximum) requirements.set(hrid, maximum);
       }
+      reqSourceItems = items;
+      cachedRequirements = requirements;
     } catch (_) { /* A missing cache must not stop the game's native editor. */ }
     return requirements;
   }
@@ -188,10 +216,12 @@
     };
   }
 
-  function createCountTracker() {
+  let sharedCountTracker = null;
+  function getCountTracker() {
+    if (sharedCountTracker) return sharedCountTracker;
     if (typeof app.Store?.counts !== "function") return null;
-    const cache = new Map(), watchers = new Map();
-    let activeOwner = "", loadingToken = 0;
+    const cache = new Map(), watchers = new Map(), pendingOwners = new Set();
+    let activeOwner = "", loadingToken = 0, flushQueued = false;
     const notifyOwner = ownerKey => {
       const counts = cache.get(ownerKey) || new Map();
       const group = watchers.get(ownerKey);
@@ -201,7 +231,7 @@
         for (const fn of fns) fn(count);
       }
     };
-    const refresh = ownerKey => {
+    const doRefresh = ownerKey => {
       if (!ownerKey) return;
       activeOwner = ownerKey;
       const token = ++loadingToken;
@@ -211,9 +241,23 @@
         notifyOwner(ownerKey);
       }).catch(() => { /* Badge counts are decorative; ignore storage read failures. */ });
     };
+    const scheduleRefresh = ownerKey => {
+      if (!ownerKey) return;
+      pendingOwners.add(ownerKey);
+      if (flushQueued) return;
+      flushQueued = true;
+      const flush = () => {
+        flushQueued = false;
+        const owners = [...pendingOwners];
+        pendingOwners.clear();
+        for (const owner of owners) doRefresh(owner);
+      };
+      if (typeof queueMicrotask === "function") queueMicrotask(flush);
+      else Promise.resolve().then(flush);
+    };
     app.Store.subscribe?.(scope => {
       const ownerKey = scope ? scope.slice(0, scope.lastIndexOf("|")) : activeOwner;
-      if (ownerKey && watchers.has(ownerKey)) refresh(ownerKey);
+      if (ownerKey && watchers.has(ownerKey)) scheduleRefresh(ownerKey);
     });
     if (typeof BroadcastChannel === "function") {
       try {
@@ -221,11 +265,11 @@
         ch.addEventListener("message", event => {
           const scope = event.data?.scope;
           const ownerKey = scope ? scope.slice(0, scope.lastIndexOf("|")) : activeOwner;
-          if (ownerKey && watchers.has(ownerKey)) refresh(ownerKey);
+          if (ownerKey && watchers.has(ownerKey)) scheduleRefresh(ownerKey);
         });
       } catch (_) { /* Ignore unavailable BroadcastChannel. */ }
     }
-    return {
+    sharedCountTracker = {
       get: (ownerKey, id) => cache.get(ownerKey)?.get(id) || 0,
       subscribe(ownerKey, id, fn) {
         const firstForOwner = !watchers.has(ownerKey);
@@ -233,7 +277,7 @@
         const group = watchers.get(ownerKey);
         if (!group.has(id)) group.set(id, new Set());
         group.get(id).add(fn);
-        if (firstForOwner || !cache.has(ownerKey)) refresh(ownerKey);
+        if (firstForOwner || !cache.has(ownerKey)) scheduleRefresh(ownerKey);
         return () => {
           group.get(id)?.delete(fn);
           if (!group.get(id)?.size) group.delete(id);
@@ -241,6 +285,7 @@
         };
       }
     };
+    return sharedCountTracker;
   }
 
   function makeCard(React, NativePanel, SceneCount) {
@@ -274,6 +319,23 @@
         this.state = { failed: false, notice: "" };
       }
       static getDerivedStateFromError() { return { failed: true }; }
+      shouldComponentUpdate(nextProps, nextState) {
+        if (this.state.failed !== nextState.failed || this.state.notice !== nextState.notice) return true;
+        if (this.props.id !== nextProps.id || this.props.name !== nextProps.name ||
+            this.props.overviewCollapsed !== nextProps.overviewCollapsed ||
+            this.props.countTracker !== nextProps.countTracker) return true;
+        const curNP = this.props.nativeProps, nextNP = nextProps.nativeProps;
+        if (curNP.overviewScenesOpen !== nextNP.overviewScenesOpen ||
+            curNP.overviewCanUpdateOptions !== nextNP.overviewCanUpdateOptions ||
+            curNP.overviewRequirements !== nextNP.overviewRequirements ||
+            curNP.characterInfo?.characterID !== nextNP.characterInfo?.characterID) return true;
+        if (nextProps.overviewCollapsed) return false;
+        return curNP.characterLoadoutDict?.[nextProps.id] !== nextNP.characterLoadoutDict?.[nextProps.id] ||
+          curNP.characterItemMap !== nextNP.characterItemMap ||
+          curNP.characterAbilityMap !== nextNP.characterAbilityMap ||
+          curNP.characterSkillMap !== nextNP.characterSkillMap ||
+          curNP.t !== nextNP.t;
+      }
       rememberCard = element => { this.element = element; };
       update(send, change) {
         if (!this.element) return;
@@ -634,20 +696,58 @@
     };
   }
 
+  const componentsByReact = new WeakMap();
+  function getComponents(React, NativePanel) {
+    let byReact = componentsByReact.get(React);
+    if (!byReact) {
+      byReact = {
+        SceneCount: makeSceneCount(React),
+        BatchImportPanel: app.LabyrinthBatch ? makeBatchImportPanel(React) : null,
+        panels: new WeakMap()
+      };
+      componentsByReact.set(React, byReact);
+    }
+    if (!byReact.BatchImportPanel && app.LabyrinthBatch) {
+      byReact.BatchImportPanel = makeBatchImportPanel(React);
+    }
+    let entry = byReact.panels.get(NativePanel);
+    if (!entry) {
+      const Preview = app.makeVirtualPreview?.(React, NativePanel);
+      entry = {
+        BatchImportPanel: byReact.BatchImportPanel,
+        VirtualPanel: app.makeVirtualPanel?.(React, Preview) || null,
+        Card: makeCard(React, NativePanel, byReact.SceneCount)
+      };
+      byReact.panels.set(NativePanel, entry);
+    }
+    return entry;
+  }
+
   function install(controller, panel, { React, codec, sprites }) {
     if (!(controller instanceof React.Component) || typeof controller.renderLoadout !== "function" ||
         typeof controller.renderMainView !== "function" || typeof controller.forceUpdate !== "function")
       throw Error("配装总览暂不兼容当前游戏组件，请更新脚本后刷新游戏。");
     const render = controller.render;
-    const SceneCount = makeSceneCount(React);
-    const countTracker = createCountTracker();
-    const VirtualPanel = app.makeVirtualPanel?.(React, app.makeVirtualPreview?.(React, controller.constructor));
-    const BatchImportPanel = app.LabyrinthBatch ? makeBatchImportPanel(React) : null;
-    const Card = makeCard(React, controller.constructor, SceneCount);
+    const countTracker = getCountTracker();
+    const { VirtualPanel, BatchImportPanel, Card } = getComponents(React, controller.constructor);
     const mounted = { panel, requirements: readRequirements(codec) };
+    let alive = true;
+    const safeForceUpdate = () => { if (alive) controller.forceUpdate(); };
     let collapsed = new Set(), collapsedOwner, collapseSaveFailed = false;
     let filterQuery = "", filterType = "all";
     let batchImportOpen = false, batchImportToken = 0, batchImportToast = "", batchImportToastTimer = null;
+    let cachedIconsDict = null, cachedNativeIcons = null;
+    const getCatalog = () => app.VirtualDraft.catalog(codec, sprites);
+    const originalUnmount = controller.componentWillUnmount;
+    controller.componentWillUnmount = function (...args) {
+      alive = false;
+      if (batchImportToastTimer) {
+        clearTimeout(batchImportToastTimer);
+        batchImportToastTimer = null;
+      }
+      if (activeScene?.controller === controller) activeScene = null;
+      return originalUnmount?.apply(this, args);
+    };
     const h = React.createElement;
 
     function changeCollapsed(owner, change) {
@@ -767,7 +867,7 @@
           key: "mwi-overview-toggle", type: "button",
           className: "mwi-overview-seg-btn" + (!showGrid ? " is-active" : ""),
           "aria-pressed": !showGrid,
-          onClick: () => switchView(!showGrid)
+          onClick: () => switchView(false)
         }, "原生列表"));
 
       const filterControls = showGrid && cards.length >= 2 && h("div", { key: "mwi-overview-filter", className: "mwi-overview-filter" },
@@ -859,10 +959,11 @@
           batchImportToast = parts.length ? `一键导入完成：${parts.join("，")}` : "所有勾选项已一致，无需更新";
           clearTimeout(batchImportToastTimer);
           batchImportToastTimer = setTimeout(() => {
+            batchImportToastTimer = null;
             batchImportToast = "";
-            controller.forceUpdate();
+            safeForceUpdate();
           }, 4200);
-          controller.forceUpdate();
+          safeForceUpdate();
         }
       });
 
@@ -884,12 +985,19 @@
       const mainChildren = children(React, main).flatMap(entry => !hasClass(entry, "characterLoadouts") ? [entry] : [toolbar,
         batchDrawer, batchToastNode, showGrid ? gridContent : entry].filter(Boolean));
       if (VirtualPanel) {
+        if (cachedIconsDict !== props.characterLoadoutDict || !cachedNativeIcons) {
+          cachedIconsDict = props.characterLoadoutDict;
+          cachedNativeIcons = Object.fromEntries(rows.map(row => [
+            props.characterLoadoutDict[row.props["data-loadout-id"]].actionTypeHrid || "",
+            children(React, row)[1]
+          ]));
+        }
         mainChildren.push(h(VirtualPanel, {
           key: "virtual-" + owner,
           owner,
           nativeProps: props,
-          getCatalog: () => app.VirtualDraft.catalog(codec, sprites),
-          nativeIcons: Object.fromEntries(rows.map(row => [props.characterLoadoutDict[row.props["data-loadout-id"]].actionTypeHrid || "", children(React, row)[1]]))
+          getCatalog,
+          nativeIcons: cachedNativeIcons
         }));
       }
       const updatedMain = React.cloneElement(main, null, mainChildren);
@@ -935,6 +1043,7 @@
   }
 
   function start() {
+    if (document.getElementById("mwi-loadout-overview-style")) return;
     const style = document.createElement("style");
     style.id = "mwi-loadout-overview-style";
     style.textContent = css;
@@ -943,16 +1052,8 @@
 
   function clientData() {
     try {
-      const game = gameRuntime();
-      if (app.VirtualDraft?.catalog) {
-        const cat = app.VirtualDraft.catalog(game?.codec, game?.sprites);
-        return { items: cat.items || null, abilities: cat.abilities || null, comparators: cat.comparators || null };
-      }
-      const raw = root.localStorage.getItem("initClientData");
-      if (!raw) return null;
-      const text = raw.trimStart().startsWith("{") ? raw : game?.codec?.decompressFromUTF16(raw);
-      if (!text) return null;
-      const parsed = JSON.parse(text);
+      const parsed = getParsedClientData(gameRuntime()?.codec);
+      if (!parsed) return null;
       return {
         items: parsed.itemDetailMap || null,
         abilities: parsed.abilityDetailMap || null,
@@ -963,6 +1064,9 @@
   function itemDetails() {
     return clientData()?.items || null;
   }
+  function hasActiveScene() {
+    return Boolean(activeScene && showGrid);
+  }
 
-  app.Overview = Object.freeze({ start, sync, currentScene, itemDetails, clientData });
+  app.Overview = Object.freeze({ start, sync, currentScene, hasActiveScene, itemDetails, clientData });
 })(globalThis);

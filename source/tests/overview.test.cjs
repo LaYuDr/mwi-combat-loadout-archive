@@ -227,11 +227,15 @@ test("folding preserves saved choices from another tab and remains usable when s
 
 test("the native list can be restored and a changed game tree falls back to the native view", () => {
   const h = harness();
-  const toggle = () => h.find(h.controller.output, node => node?.key === "mwi-overview-toggle");
-  toggle().props.onClick();
+  const nativeBtn = () => h.find(h.controller.output, node => node?.key === "mwi-overview-toggle");
+  const gridBtn = () => h.find(h.controller.output, node => node?.key === "mwi-overview-mode-grid");
+  nativeBtn().props.onClick();
   assert.equal(h.grid(), undefined);
   assert(h.find(h.controller.output, node => node?.props?.["data-loadout-id"] === 13));
-  toggle().props.onClick();
+  // Clicking "原生列表" again must stay on native view rather than toggling back.
+  nativeBtn().props.onClick();
+  assert.equal(h.grid(), undefined);
+  gridBtn().props.onClick();
   assert(h.grid());
   h.app.Overview.sync();
   assert(h.grid());
@@ -259,4 +263,88 @@ test("overview search and type filters narrow visible cards without mutating gam
   filterBtn("战斗").props.onClick();
   assert.deepEqual(h.grid().props.children.flat().map(c => c.props.id), [12]);
   assert.deepEqual(h.requests, []);
+});
+
+test("countTracker is a singleton that coalesces bursts and Overview.start is idempotent", async () => {
+  let subscribes = 0, channels = 0, countReads = 0, storeListener = null;
+  const appended = [];
+  const head = { append: node => appended.push(node) };
+  const doc = {
+    head,
+    getElementById: id => appended.find(node => node.id === id) || null,
+    createElement: tag => ({ tag, id: "", textContent: "" })
+  };
+  const React = {
+    createElement: (type, props, ...children) => ({ type, key: props?.key, props: { ...props, children } }),
+    cloneElement: (node, props, ...children) => ({ ...node, props: { ...node.props, ...props, children } }),
+    Children: { toArray: value => [value].flat(Infinity).filter(entry => entry != null && typeof entry !== "boolean") },
+    Component: class {
+      constructor(props) { this.props = props; }
+      forceUpdate() { this.output = this.render(); }
+    }
+  };
+  const native = (part, properties, ...children) => React.createElement("div", { ...properties, className: `LoadoutsPanel_${part}__test` }, ...children);
+  class NativePanel extends React.Component {
+    constructor(props) { super(props); this.state = { selectedCharacterLoadoutId: null }; }
+    renderMainView() {
+      return native("mainView", {}, native("characterLoadouts", {},
+        native("characterLoadout", { "data-loadout-id": 12, onClick() {} }, "h", "i", "甲")));
+    }
+    renderLoadout() { return native("selectedLoadout"); }
+    render() { return native("loadoutsPanel", {}, this.renderMainView()); }
+  }
+  const makeCtrl = () => new NativePanel({
+    characterInfo: { characterID: 71 },
+    characterLoadoutDict: { 12: { id: 12, name: "甲" } },
+    updateLoadoutSlotHandler() {}
+  });
+  let currentCtrl = makeCtrl();
+  const panel = { querySelector: sel => sel === "[data-mwi-overview-status]" ? null : ({}), contains: () => true };
+  const webpack = { c: { 0: { exports: React } }, m: {} };
+  const chunks = [];
+  chunks.push = probe => { const id = probe[2][0][0]; webpack.m[id] = probe[1][id]; webpack.c[id] = {}; webpack.m[id](webpack.c[id], {}, webpack); return Array.prototype.push.call(chunks, probe); };
+  const app = {
+    Adapter: { visibleLoadoutPanel: () => panel, loadoutController: () => currentCtrl },
+    Store: {
+      subscribe: fn => { subscribes++; storeListener = fn; return () => {}; },
+      counts: async () => { countReads++; return new Map([[12, 2]]); }
+    }
+  };
+  vm.runInNewContext(source, {
+    MWILoadoutScenes: app,
+    webpackJsonprpg_web: chunks,
+    document: doc,
+    location: { origin: "https://milkywayidle.com" },
+    BroadcastChannel: class { constructor() { channels++; } addEventListener() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    setTimeout,
+    clearTimeout
+  });
+  const find = (node, predicate) => {
+    if (predicate(node)) return node;
+    for (const entry of React.Children.toArray(node?.props?.children)) {
+      const match = find(entry, predicate);
+      if (match) return match;
+    }
+  };
+  app.Overview.start();
+  app.Overview.start();
+  assert.equal(appended.length, 1);
+  app.Overview.sync();
+  const firstCard = find(currentCtrl.output, node => node?.props?.id === 12);
+  currentCtrl.componentWillUnmount?.();
+  currentCtrl = makeCtrl();
+  app.Overview.sync();
+  const secondCard = find(currentCtrl.output, node => node?.props?.id === 12);
+  assert.equal(firstCard.type, secondCard.type);
+  assert.equal(subscribes, 1);
+  assert.equal(channels, 1);
+  const tracker = secondCard.props.countTracker;
+  const unsub = tracker.subscribe("https://milkywayidle.com|71", 12, () => {});
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(countReads, 1);
+  for (let i = 0; i < 8; i++) storeListener("https://milkywayidle.com|71|12");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(countReads, 2);
+  unsub();
 });
