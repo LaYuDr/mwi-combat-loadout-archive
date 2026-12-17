@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.32] - 2026-12-17
+
+### Changed
+
+- 同步规划助手共享游戏数据读取器：补齐迷宫生活商店升级、茶箱、生活/强化迷宫配装及社区 Buff 到期时间读取。
+
 ## [0.2.31] - 2026-12-16
 
 ### Changed
