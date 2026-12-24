@@ -56,3 +56,16 @@ test("equipment targeting locates belt slot at row 4 column 3 without overview t
   assert.equal(context.MWILoadoutScenes.Adapter.target({ setup, overview: true }, { kind: "equipment", slot: "belt" }), beltCell);
   assert.equal(context.MWILoadoutScenes.Adapter.target({ setup, overview: true }, { kind: "equipment", slot: "milking_tool" }), toolOverview);
 });
+test("ability targeting skips preceding talismans container sharing LoadoutsPanel_abilities class", () => {
+  const talismanEl = { __reactFiber$1: { memoizedProps: { slotIndex: 1, currentTalisman: null } } };
+  const abilityEl = { __reactFiber$1: { memoizedProps: { slotNumber: 2, currentAbility: null } } };
+  const talismansBox = { children: [talismanEl] };
+  const abilitiesBox = { children: [abilityEl] };
+  const context = { MWILoadoutScenes: { Core }, document: {}, location: { origin: "https://www.milkywayidlecn.com" } };
+  vm.runInNewContext(adapter, context);
+  const setup = {
+    querySelector: sel => sel.includes("abilities") ? talismansBox : null,
+    querySelectorAll: sel => sel.includes("abilities") ? [talismansBox, abilitiesBox] : []
+  };
+  assert.equal(context.MWILoadoutScenes.Adapter.target({ setup }, { kind: "ability", slot: 2 }), abilityEl);
+});

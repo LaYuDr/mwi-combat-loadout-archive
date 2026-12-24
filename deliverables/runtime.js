@@ -249,11 +249,13 @@
         throw Error("配装包含无法识别或重复的装备槽位，未导入。");
       slots.add(slot);
       if (gear === null) { raw.wearableMap[`/item_locations/${slot}`] = null; continue; }
-      if (!object(gear) || !(gear.itemHrid === "" || hrid(gear.itemHrid, "items")) ||
-          !Number.isSafeInteger(gear.enhancementLevel) || gear.enhancementLevel < 0 || gear.enhancementLevel > 1000)
+      const emptyGear = object(gear) && gear.itemHrid === "";
+      const enhLevel = emptyGear && gear.enhancementLevel == null ? 0 : gear.enhancementLevel;
+      if (!object(gear) || !(emptyGear || hrid(gear.itemHrid, "items")) ||
+          !Number.isSafeInteger(enhLevel) || enhLevel < 0 || enhLevel > 1000)
         throw Error(`“${EQUIPMENT[slot]}”的装备或强化等级无法识别，未导入。`);
       raw.wearableMap[`/item_locations/${slot}`] = gear.itemHrid
-        ? `${characterId}::/item_locations/inventory::${gear.itemHrid}::${gear.enhancementLevel}` : null;
+        ? `${characterId}::/item_locations/inventory::${gear.itemHrid}::${enhLevel}` : null;
     }
     raw.useExactEnhancement = true;
     raw.abilityMap = {};
@@ -1027,9 +1029,9 @@
       const row = position[0] - (ctx.overview && change.slot.endsWith("_tool") ? 1 : 0);
       return [...slots.children].find(el => el.style.gridRowStart === String(row) && el.style.gridColumnStart === String(position[1])) || null;
     }
-    const container = ctx.setup.querySelector(selector(kind === "ability" ? "abilities" : "consumables"));
-    if (!container) return null;
-    const candidates = [...container.children].filter(el => fibers(el, props => kind === "ability"
+    const containers = [...ctx.setup.querySelectorAll(selector(kind === "ability" ? "abilities" : "consumables"))];
+    if (!containers.length) return null;
+    const candidates = containers.flatMap(container => [...container.children]).filter(el => fibers(el, props => kind === "ability"
       ? props.slotNumber === change.slot
       : props.slotIndex === change.slot && props.consumableSlotTypeHrid === `/consumable_slot_types/${kind}`));
     if (candidates.length !== 1) return null;
@@ -2709,6 +2711,7 @@
       // A viewer's locked slots must not hide skills in the shared configuration.
       props.characterSkillMap.set("/skills/intelligence", { level: 999, experience: 0 });
       props.characterItemMap = new Map();
+      props.characterTalismanMap = new Map();
       props.loadLoadoutHandler = noop;
       const renderer = new NativePanel(props);
       renderer.state = { ...renderer.state, selectedCharacterLoadoutId: raw.id };
@@ -2742,6 +2745,8 @@
           label = (isFood ? "食物 " : "饮料 ") + (p.slotIndex + 1) + "：" +
             app.Adapter.describe({ props: nativeProps }, { kind: "food" }, p.itemHrid || null);
           if (p.itemHrid) { tipKind = isFood ? "food" : "drink"; tipId = p.itemHrid; }
+        } else if ("slotIndex" in p && "currentTalisman" in p) {
+          label = "符石 " + p.slotIndex + (p.currentTalisman ? "：已装配" : "：空槽");
         }
         if (label) {
           const safe = {};
@@ -4374,7 +4379,7 @@
   const marker = "data-mwi-loadout-overview";
   const collapseKey = owner => `mwi-layu:loadout-overview:collapsed:v1:${owner}`;
   const installed = new WeakMap();
-  const slotTypes = new Set(["equipment", "ability", "food", "drink", "ability_trigger", "food_trigger", "drink_trigger"]);
+  const slotTypes = new Set(["equipment", "ability", "food", "drink", "ability_trigger", "food_trigger", "drink_trigger", "talisman"]);
   const optionLabels = [
     ["isDefaultChanged", "默认"],
     ["suppressValidationChanged", "缺失不提醒"],
@@ -4703,6 +4708,7 @@
           curNP.characterItemMap !== nextNP.characterItemMap ||
           curNP.characterAbilityMap !== nextNP.characterAbilityMap ||
           curNP.characterSkillMap !== nextNP.characterSkillMap ||
+          curNP.characterTalismanMap !== nextNP.characterTalismanMap ||
           curNP.t !== nextNP.t;
       }
       rememberCard = element => { this.element = element; };

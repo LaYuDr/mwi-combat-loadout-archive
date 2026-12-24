@@ -19,6 +19,7 @@
       // A viewer's locked slots must not hide skills in the shared configuration.
       props.characterSkillMap.set("/skills/intelligence", { level: 999, experience: 0 });
       props.characterItemMap = new Map();
+      props.characterTalismanMap = new Map();
       props.loadLoadoutHandler = noop;
       const renderer = new NativePanel(props);
       renderer.state = { ...renderer.state, selectedCharacterLoadoutId: raw.id };
@@ -52,6 +53,8 @@
           label = (isFood ? "食物 " : "饮料 ") + (p.slotIndex + 1) + "：" +
             app.Adapter.describe({ props: nativeProps }, { kind: "food" }, p.itemHrid || null);
           if (p.itemHrid) { tipKind = isFood ? "food" : "drink"; tipId = p.itemHrid; }
+        } else if ("slotIndex" in p && "currentTalisman" in p) {
+          label = "符石 " + p.slotIndex + (p.currentTalisman ? "：已装配" : "：空槽");
         }
         if (label) {
           const safe = {};

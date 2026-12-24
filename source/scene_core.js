@@ -247,11 +247,13 @@
         throw Error("配装包含无法识别或重复的装备槽位，未导入。");
       slots.add(slot);
       if (gear === null) { raw.wearableMap[`/item_locations/${slot}`] = null; continue; }
-      if (!object(gear) || !(gear.itemHrid === "" || hrid(gear.itemHrid, "items")) ||
-          !Number.isSafeInteger(gear.enhancementLevel) || gear.enhancementLevel < 0 || gear.enhancementLevel > 1000)
+      const emptyGear = object(gear) && gear.itemHrid === "";
+      const enhLevel = emptyGear && gear.enhancementLevel == null ? 0 : gear.enhancementLevel;
+      if (!object(gear) || !(emptyGear || hrid(gear.itemHrid, "items")) ||
+          !Number.isSafeInteger(enhLevel) || enhLevel < 0 || enhLevel > 1000)
         throw Error(`“${EQUIPMENT[slot]}”的装备或强化等级无法识别，未导入。`);
       raw.wearableMap[`/item_locations/${slot}`] = gear.itemHrid
-        ? `${characterId}::/item_locations/inventory::${gear.itemHrid}::${gear.enhancementLevel}` : null;
+        ? `${characterId}::/item_locations/inventory::${gear.itemHrid}::${enhLevel}` : null;
     }
     raw.useExactEnhancement = true;
     raw.abilityMap = {};

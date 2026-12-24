@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.34] - 2026-12-24
+
+### Changed
+
+- 适配游戏新版符石机制：总览支持编辑符石并监听符石背包更新，修复穿戴腰带后技能与触发器定位偏移，隔离虚拟预览符石槽，并容错导入空装备槽缺少强化等级。
+
 ## [0.2.33] - 2026-12-24
 
 ### Changed

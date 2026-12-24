@@ -18,6 +18,7 @@ test("native virtual preview isolates game state, shows unowned skills and remov
         part("buttonsContainer", h("button", { onClick: this.props.loadLoadoutHandler }, "装备")),
         part("playerModel", h("NativeItem", {name:"头部",currentItem:{itemHrid:"/items/hood",enhancementLevel:7},selectItemHandler:this.props.updateLoadoutSlotHandler})),
         part("abilities", h("NativeAbility", {slotNumber:1,currentAbility:this.props.characterAbilityMap.get(raw.abilityMap[1]),equipAbilityHandler:this.props.updateLoadoutSlotHandler})),
+        part("abilities", h("NativeTalisman", {slotIndex:1,currentTalisman:null,selectTalismanHandler:this.props.updateLoadoutSlotHandler})),
         part("consumables", h("NativeConsumable", {slotIndex:0,consumableSlotTypeHrid:"/consumable_slot_types/drink",itemHrid:"/items/tea",addConsumableHandler:this.props.updateLoadoutSlotHandler})))));
     }
   }
@@ -35,7 +36,9 @@ test("native virtual preview isolates game state, shows unowned skills and remov
   walk(output);
   assert.equal(all.some(n=>n.props.className?.includes("buttonsContainer")),false);
   const slots = all.filter(n=>n.props.className === "mwi-virtual-slot");
-  assert.equal(slots.length,3); assert.match(slots[0].props.children[0].props.title,/最高强化/); assert.doesNotMatch(slots[0].props.children[0].props.title,/null/);
+  assert.equal(slots.length,4); assert.match(slots[0].props.children[0].props.title,/最高强化/); assert.doesNotMatch(slots[0].props.children[0].props.title,/null/);
+  assert.equal(typeof rendererProps.characterTalismanMap?.get, "function");
+  assert.equal(rendererProps.characterTalismanMap.size, 0);
   for (const slot of slots) assert.equal(slot.props.children[0].props.children[0].props.inert,"");
   for (const node of all) for (const value of Object.values(node.props)) if(typeof value === "function") value();
   assert.equal(gameWrites,0); assert.equal(mounted,0);

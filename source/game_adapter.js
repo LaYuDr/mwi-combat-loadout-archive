@@ -129,9 +129,9 @@
       const row = position[0] - (ctx.overview && change.slot.endsWith("_tool") ? 1 : 0);
       return [...slots.children].find(el => el.style.gridRowStart === String(row) && el.style.gridColumnStart === String(position[1])) || null;
     }
-    const container = ctx.setup.querySelector(selector(kind === "ability" ? "abilities" : "consumables"));
-    if (!container) return null;
-    const candidates = [...container.children].filter(el => fibers(el, props => kind === "ability"
+    const containers = [...ctx.setup.querySelectorAll(selector(kind === "ability" ? "abilities" : "consumables"))];
+    if (!containers.length) return null;
+    const candidates = containers.flatMap(container => [...container.children]).filter(el => fibers(el, props => kind === "ability"
       ? props.slotNumber === change.slot
       : props.slotIndex === change.slot && props.consumableSlotTypeHrid === `/consumable_slot_types/${kind}`));
     if (candidates.length !== 1) return null;

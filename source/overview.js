@@ -5,7 +5,7 @@
   const marker = "data-mwi-loadout-overview";
   const collapseKey = owner => `mwi-layu:loadout-overview:collapsed:v1:${owner}`;
   const installed = new WeakMap();
-  const slotTypes = new Set(["equipment", "ability", "food", "drink", "ability_trigger", "food_trigger", "drink_trigger"]);
+  const slotTypes = new Set(["equipment", "ability", "food", "drink", "ability_trigger", "food_trigger", "drink_trigger", "talisman"]);
   const optionLabels = [
     ["isDefaultChanged", "默认"],
     ["suppressValidationChanged", "缺失不提醒"],
@@ -334,6 +334,7 @@
           curNP.characterItemMap !== nextNP.characterItemMap ||
           curNP.characterAbilityMap !== nextNP.characterAbilityMap ||
           curNP.characterSkillMap !== nextNP.characterSkillMap ||
+          curNP.characterTalismanMap !== nextNP.characterTalismanMap ||
           curNP.t !== nextNP.t;
       }
       rememberCard = element => { this.element = element; };
