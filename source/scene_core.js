@@ -3,7 +3,7 @@
   const app = root.MWILoadoutScenes = root.MWILoadoutScenes || {};
   const EQUIPMENT = {
     back: "背部", head: "头部", trinket: "徽章", main_hand: "主手", off_hand: "副手",
-    body: "身体", hands: "手部", legs: "腿部", pouch: "食物袋", feet: "脚部",
+    body: "身体", hands: "手部", legs: "腿部", pouch: "食物袋", feet: "脚部", belt: "腰带",
     neck: "项链", earrings: "耳环", ring: "戒指", charm: "护符",
     milking_tool: "挤奶工具", foraging_tool: "采摘工具", woodcutting_tool: "伐木工具",
     cheesesmithing_tool: "奶酪锻造工具", crafting_tool: "制作工具", tailoring_tool: "缝纫工具",
@@ -168,7 +168,7 @@
       if (typeof value === "string") {
         try { value = JSON.parse(value); } catch (_) { throw Error(`角色 ${key} 的内容不是有效 JSON。`); }
       }
-      if (!object(value?.player) || !Array.isArray(value.player.equipment) || value.player.equipment.length > 24)
+      if (!object(value?.player) || !Array.isArray(value.player.equipment) || value.player.equipment.length > Object.keys(EQUIPMENT).length)
         throw Error(`角色 ${key} 的装备格式无法识别。`);
       const equipment = {};
       for (const gear of value.player.equipment) {

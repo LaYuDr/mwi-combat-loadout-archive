@@ -158,3 +158,46 @@ test("tagged virtual shares and batch entries preserve the destination slots on 
   assert.equal(adopted[0].ctx.raw.loadoutTag, "【迷宫】");
   assert.equal(adopted[0].ctx.raw.abilityMap[1], "/abilities/heal");
 });
+
+test("virtual editor draft supports equipping, validating, and sharing belt slot items", () => {
+  const { app } = harness();
+  app.Adapter = { describe: (_ctx, _change, id) => id };
+  vm.runInNewContext(fs.readFileSync(require.resolve("../virtual_editor.js"), "utf8"), { MWILoadoutScenes: app });
+  const Draft = app.VirtualDraft;
+  const catalog = {
+    maxLevel: 20,
+    items: {
+      "/items/celestial_belt": {
+        equipmentDetail: { type: "/equipment_types/belt" },
+        enhancementCosts: [{ itemHrid: "/items/coin", count: 1 }]
+      },
+      "/items/hood": {
+        equipmentDetail: { type: "/equipment_types/head" },
+        enhancementCosts: [{ itemHrid: "/items/coin", count: 1 }]
+      }
+    },
+    abilities: {}
+  };
+  const snap = Draft.empty();
+  Draft.equip(snap.raw, "belt", "/items/celestial_belt", 9, catalog);
+  assert.equal(snap.raw.wearableMap["/item_locations/belt"], "0::/item_locations/belt::/items/celestial_belt::9");
+  assert.throws(() => Draft.equip(snap.raw, "belt", "/items/hood", 5, catalog), /不适合当前槽位/);
+
+  const roundtrip = Draft.parse(Draft.share({ name: "腰带虚拟配装", snapshot: snap }));
+  assert.equal(roundtrip.snapshot.raw.wearableMap["/item_locations/belt"], "0::/item_locations/belt::/items/celestial_belt::9");
+
+  const rendered = [];
+  const React = {
+    Component: class { constructor(props) { this.props = props; } setState() {} },
+    createElement: (type, props, ...children) => {
+      const node = { type, props, children };
+      if (props?.["aria-label"]?.startsWith("腰带：")) rendered.push(node);
+      return node;
+    }
+  };
+  const Editor = app.makeVirtualEditor(React);
+  const editor = new Editor({ scene: { name: "腰带虚拟配装", snapshot: roundtrip.snapshot }, catalog, nativeProps: {} });
+  editor.render();
+  assert.equal(rendered.length, 1);
+  assert.deepEqual({ ...rendered[0].props.style }, { gridRow: 4, gridColumn: 3 });
+});

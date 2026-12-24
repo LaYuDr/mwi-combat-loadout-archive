@@ -581,3 +581,64 @@ test("planApply orders setting -> pouch -> 2H/off-hand -> gear -> abilities -> c
   assert.equal(finalPlan.actionableCount, 0);
   assert.deepEqual(finalPlan.blockedSteps.map(s => s.key), ["equipment:head"]);
 });
+
+test("belt equipment slot supports diffing, modern/legacy import-export, and planApply", () => {
+  assert.equal(Core.EQUIPMENT.belt, "腰带");
+  const current = raw();
+  const target = raw();
+  const beltLoc = "/item_locations/belt";
+  const beltHash = "71::/item_locations/inventory::/items/celestial_belt::10";
+  target.wearableMap[beltLoc] = beltHash;
+
+  const changes = Core.diff(current, Core.snapshot(target));
+  const beltChange = changes.find(c => c.kind === "equipment" && c.slot === "belt");
+  assert.ok(beltChange, "belt diff entry expected");
+  assert.equal(beltChange.label, "腰带");
+  assert.equal(beltChange.from, null);
+  assert.deepEqual(beltChange.to, { itemHrid: "/items/celestial_belt", enhancementLevel: 10 });
+
+  const soloImport = Core.importSolo(JSON.stringify({
+    format: "mwi-vue-solo",
+    version: 2,
+    player: {
+      equipment: { belt: { itemHrid: "/items/celestial_belt", enhancementLevel: 8 } },
+      abilities: [],
+      food: [],
+      drinks: [],
+      triggerMap: {}
+    }
+  }), current, 71);
+  assert.equal(soloImport.wearableMap[beltLoc], "71::/item_locations/inventory::/items/celestial_belt::8");
+
+  const legacyAllSlots = Object.keys(Core.EQUIPMENT).map(slot => ({
+    itemLocationHrid: `/item_locations/${slot}`,
+    itemHrid: slot === "belt" ? "/items/celestial_belt" : "/items/bow",
+    enhancementLevel: 5
+  }));
+  const parsedLegacy = Core.parseImportData({
+    player: { equipment: legacyAllSlots },
+    food: { "/action_types/combat": [] },
+    drinks: { "/action_types/combat": [] },
+    abilities: [null, null, null, null, null],
+    triggerMap: {}
+  });
+  assert.equal(parsedLegacy[0].player.equipment.belt.itemHrid, "/items/celestial_belt");
+
+  const skillMap = new Map(
+    ["stamina", "intelligence", "attack", "melee", "defense", "ranged", "magic"].map(s => [`/skills/${s}`, { level: 90, experience: 0 }])
+  );
+  const exported = JSON.parse(Core.exportSimulator(target, "带腰带配装", "vue", { characterSkillMap: skillMap }).text);
+  assert.deepEqual(exported.player.equipment.belt, { itemHrid: "/items/celestial_belt", enhancementLevel: 10 });
+
+  const plan = Core.planApply(current, Core.snapshot(target), {
+    itemDetails: { "/items/celestial_belt": { equipmentDetail: { type: "/equipment_types/belt" } } },
+    characterItemMap: new Map([
+      [beltHash, { itemLocationHrid: "/item_locations/inventory", itemHrid: "/items/celestial_belt", enhancementLevel: 10, count: 1 }]
+    ])
+  });
+  const beltStep = plan.steps.find(step => step.key === "equipment:belt");
+  assert.ok(beltStep, "belt plan step expected");
+  assert.equal(beltStep.status, "ready");
+  assert.equal(beltStep.payload.slotKey, beltLoc);
+  assert.equal(beltStep.payload.itemIdentifier, beltHash);
+});

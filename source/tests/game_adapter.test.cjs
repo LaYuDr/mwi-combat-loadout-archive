@@ -42,3 +42,17 @@ test("root traversal terminates on cycles and enforces its scan budget", () => {
   tail.child = h.classFiber; h.root._reactRootContainer.current = first;
   assert.throws(h.read, /无法读取/);
 });
+test("equipment targeting locates belt slot at row 4 column 3 without overview tool shift", () => {
+  const feetCell = { style: { gridRowStart: "4", gridColumnStart: "2" } };
+  const beltCell = { style: { gridRowStart: "4", gridColumnStart: "3" } };
+  const charmCell = { style: { gridRowStart: "4", gridColumnStart: "5" } };
+  const toolNormal = { style: { gridRowStart: "7", gridColumnStart: "1" } };
+  const toolOverview = { style: { gridRowStart: "6", gridColumnStart: "1" } };
+  const playerModel = { children: [feetCell, beltCell, charmCell, toolNormal, toolOverview] };
+  const context = { MWILoadoutScenes: { Core }, document: {}, location: { origin: "https://www.milkywayidlecn.com" } };
+  vm.runInNewContext(adapter, context);
+  const setup = { querySelector: sel => sel.includes("playerModel") ? playerModel : null };
+  assert.equal(context.MWILoadoutScenes.Adapter.target({ setup, overview: false }, { kind: "equipment", slot: "belt" }), beltCell);
+  assert.equal(context.MWILoadoutScenes.Adapter.target({ setup, overview: true }, { kind: "equipment", slot: "belt" }), beltCell);
+  assert.equal(context.MWILoadoutScenes.Adapter.target({ setup, overview: true }, { kind: "equipment", slot: "milking_tool" }), toolOverview);
+});

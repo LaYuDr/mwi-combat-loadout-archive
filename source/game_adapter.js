@@ -122,7 +122,7 @@
       const slots = ctx.setup.querySelector(selector("playerModel"));
       if (!slots) return null;
       const position = { back: [1,1], head: [1,2], trinket: [1,3], main_hand: [2,1], off_hand: [2,3], body: [2,2],
-        hands: [3,1], legs: [3,2], pouch: [3,3], feet: [4,2], neck: [1,5], earrings: [2,5], ring: [3,5], charm: [4,5],
+        hands: [3,1], legs: [3,2], pouch: [3,3], feet: [4,2], belt: [4,3], neck: [1,5], earrings: [2,5], ring: [3,5], charm: [4,5],
         milking_tool: [7,1], foraging_tool: [7,2], woodcutting_tool: [7,3], cheesesmithing_tool: [7,4], crafting_tool: [7,5],
         tailoring_tool: [8,1], cooking_tool: [8,2], brewing_tool: [8,3], alchemy_tool: [8,4], enhancing_tool: [8,5] }[change.slot];
       if (!position) return null;

@@ -12,7 +12,7 @@
     back: [1, 1], head: [1, 2], trinket: [1, 3], neck: [1, 5],
     main_hand: [2, 1], body: [2, 2], off_hand: [2, 3], earrings: [2, 5],
     hands: [3, 1], legs: [3, 2], pouch: [3, 3], ring: [3, 5],
-    feet: [4, 2], charm: [4, 5]
+    feet: [4, 2], belt: [4, 3], charm: [4, 5]
   };
 
   let cachedParsed = null, cachedBaseCatalog = null;

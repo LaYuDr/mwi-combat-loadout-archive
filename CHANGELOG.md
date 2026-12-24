@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.33] - 2026-12-24
+
+### Changed
+
+- 适配游戏新版腰带（belt）装备槽位的配装对比、高亮定位与虚拟配装编辑，并同步最新游戏数据读取模块。
+
 ## [0.2.32] - 2026-12-17
 
 ### Changed
