@@ -636,6 +636,9 @@
 .mwi-overview-notice { padding: .48rem .625rem; margin: 0; color: var(--mwi-warn); font-size: .84rem; }
 
 [data-mwi-loadout-overview] .mwi-overview-card [class*="LoadoutsPanel_selectedLoadout__"] { padding: 0; align-items: stretch; }
+.mwi-overview-buttons-anchor { display: none !important; }
+[data-mwi-loadout-overview] .mst-eds-loadout-actions,
+.mwi-virtual-native .mst-eds-loadout-actions { display: none !important; }
 [data-mwi-loadout-overview] .mwi-overview-card [class*="LoadoutsPanel_details__"] { min-width: 0; width: 100%; margin: 0; }
 [data-mwi-loadout-overview] .mwi-overview-card [class*="LoadoutsPanel_details__"] [class*="LoadoutsPanel_setup__"] {
   --item-size-normal: min(3.75rem, max(1px, calc((100cqi - 2.25rem) / 5)));

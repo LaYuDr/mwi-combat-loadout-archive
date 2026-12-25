@@ -34,7 +34,11 @@ test("native virtual preview isolates game state, shows unowned skills and remov
   const all = [];
   function walk(node) { if (!node?.props) return; all.push(node); React.Children.toArray(node.props.children).forEach(walk); }
   walk(output);
-  assert.equal(all.some(n=>n.props.className?.includes("buttonsContainer")),false);
+  const btnContainers = all.filter(n => n.props.className?.includes("buttonsContainer"));
+  assert.equal(btnContainers.length, 1);
+  assert.equal(btnContainers[0].props.hidden, true);
+  assert.equal(React.Children.toArray(btnContainers[0].props.children).length, 0);
+  assert.equal(all.some(n => n.type === "button"), false);
   const slots = all.filter(n=>n.props.className === "mwi-virtual-slot");
   assert.equal(slots.length,4); assert.match(slots[0].props.children[0].props.title,/最高强化/); assert.doesNotMatch(slots[0].props.children[0].props.title,/null/);
   assert.equal(typeof rendererProps.characterTalismanMap?.get, "function");

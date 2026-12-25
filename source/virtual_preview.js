@@ -71,7 +71,16 @@
             h("div", { title: label, "aria-label": label, role: "img", tabIndex: 0, ...hoverProps },
               h("div", { inert: "", "aria-hidden": true }, React.cloneElement(node, safe))));
         }
-        return React.cloneElement(node, null, ...children(node).filter(node => !part(node, "buttonsContainer")).map(decorate));
+        const kept = children(node).filter(entry => !part(entry, "buttonsContainer")).map(decorate);
+        if (part(node, "setup")) {
+          kept.push(h("div", {
+            key: "mwi-buttons-anchor",
+            className: "mwi-overview-buttons-anchor LoadoutsPanel_buttonsContainer__mwiAnchor",
+            hidden: true,
+            "aria-hidden": true
+          }));
+        }
+        return React.cloneElement(node, null, ...kept);
       }
       // Preserve the native CSS ancestry: its grid rules are scoped through these wrappers.
       return React.cloneElement(shell, null, React.cloneElement(details, null, decorate(setup)));

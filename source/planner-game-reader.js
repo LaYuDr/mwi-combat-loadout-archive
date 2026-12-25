@@ -373,13 +373,35 @@
       ["drinks", drinks]
     ]) {
       if (!rows) continue;
-      setup[field] = Array.from({ length: 3 }, (_, i) => {
-        const row = gameEntry(rows, i);
-        const id = typeof row === "string" ? row : row?.itemHrid;
-        if (!isGameItemHrid(id)) return null;
-        saveRules(id, supplyRules);
-        return id;
-      });
+      const byIdx =
+        Array.isArray(rows) &&
+        rows.some(
+          (r) => r && typeof r === "object" && Number.isInteger(r.slotIndex) && r.slotIndex >= 0 && r.slotIndex < 3
+        );
+      if (byIdx) {
+        const slots = Array(3).fill(null),
+          rest = [];
+        for (const r of rows) {
+          const id = typeof r === "string" ? r : r?.itemHrid;
+          if (!isGameItemHrid(id)) continue;
+          if (Number.isInteger(r?.slotIndex) && r.slotIndex >= 0 && r.slotIndex < 3) slots[r.slotIndex] = id;
+          else rest.push(id);
+        }
+        for (const id of rest) {
+          const i = slots.indexOf(null);
+          if (i >= 0) slots[i] = id;
+        }
+        for (const id of slots) if (id) saveRules(id, supplyRules);
+        setup[field] = slots;
+      } else {
+        setup[field] = Array.from({ length: 3 }, (_, i) => {
+          const row = gameEntry(rows, i);
+          const id = typeof row === "string" ? row : row?.itemHrid;
+          if (!isGameItemHrid(id)) return null;
+          saveRules(id, supplyRules);
+          return id;
+        });
+      }
     }
     if (setup.abilities || setup.food || setup.drinks) {
       return preset || abilityRules || supplyRules || Object.keys(triggerMap).length ? { ...setup, triggerMap } : setup;
@@ -1104,14 +1126,15 @@
         .map(({ slotNumber, abilityHrid, level }) => [slotNumber, { abilityHrid, level }])
     );
     const combatAction = "/action_types/combat";
-    const foodSlots = state.actionTypeFoodSlotsDict ?? state.actionTypeFoodSlotsMap;
-    const drinkSlots = state.actionTypeDrinkSlotsDict ?? state.actionTypeDrinkSlotsMap;
+    const pickMap = (a, b) => (hasGameEntries(a) ? a : (b ?? a));
+    const foodSlots = pickMap(state.actionTypeFoodSlotsDict, state.actionTypeFoodSlotsMap);
+    const drinkSlots = pickMap(state.actionTypeDrinkSlotsDict, state.actionTypeDrinkSlotsMap);
     const currentCombat = readCombatSlots(
       abilityRows && ((slot) => equippedAbilities.get(slot)),
       foodSlots && (gameEntry(foodSlots, combatAction) ?? []),
       drinkSlots && (gameEntry(drinkSlots, combatAction) ?? []),
-      state.abilityCombatTriggersDict ?? state.abilityCombatTriggersMap,
-      state.consumableCombatTriggersDict ?? state.consumableCombatTriggersMap
+      pickMap(state.abilityCombatTriggersDict, state.abilityCombatTriggersMap),
+      pickMap(state.consumableCombatTriggersDict, state.consumableCombatTriggersMap)
     );
     const { talismanById, talismans, slottedTalismans, hasSource: hasTalismans } = extractCharacterTalismans(state);
     const labyrinth = extractLabyrinthProfile(state, character, items, abilities, talismanById);
@@ -1270,13 +1293,11 @@
     const ownerId = Number(game.character.id);
     const slotEntries = gameEntries(info?.partySlotMap);
     const slots = slotEntries.map(([, slot]) => slot);
-    if (
-      !Number.isSafeInteger(id) ||
-      id <= 0 ||
-      !slots.some((slot) => Number(slot?.characterID ?? slot?.characterId) === ownerId)
-    ) {
+    const ownerSlot = slots.find((slot) => Number(slot?.characterID ?? slot?.characterId) === ownerId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !ownerSlot) {
       return { id: 0, members: [] };
     }
+    const ownerLoadoutId = Number(ownerSlot.characterLoadoutID ?? ownerSlot.characterLoadoutId) || 0;
     const members = new Map();
     for (const [slotKey, slot] of slotEntries) {
       const characterId = Number(slot?.characterID ?? slot?.characterId);
@@ -1304,7 +1325,8 @@
       id,
       members: [...members.values()].slice(0, 4),
       ...(actionHrid && { actionHrid }),
-      ...(difficultyTier != null && { difficultyTier })
+      ...(difficultyTier != null && { difficultyTier }),
+      ...(ownerLoadoutId > 0 && { ownerLoadoutId })
     };
   }
 
@@ -1383,7 +1405,7 @@
       if (!isGameItemHrid(id)) return null;
       const detail = gameEntry(detailMap, id);
       if (detail) {
-        if (!detail.consumableDetail?.usableInActionTypeMap?.[combatAction]) return null;
+        if (!gameEntry(detail.consumableDetail?.usableInActionTypeMap, combatAction)) return null;
         const field = supplyFields?.[id] || detail.categoryHrid?.split("/").pop();
         return field === "food" ? "food" : field === "drinks" || field === "drink" ? "drinks" : null;
       }
@@ -1413,44 +1435,87 @@
       return [...bySlotIdx.values()].sort((a, b) => a.slotIndex - b.slotIndex);
     };
     const slottedTalismans = cleanViewedTalismans(raw.slottedTalismans);
-    const readTypedSlots = (rows, expected) =>
-      Array.from({ length: 3 }, (_, i) => {
+    const readTypedSlots = (rows, expected) => {
+      const hasSlotIndex =
+        Array.isArray(rows) &&
+        rows.some(
+          (r) => r && typeof r === "object" && Number.isInteger(r.slotIndex) && r.slotIndex >= 0 && r.slotIndex < 3
+        );
+      if (hasSlotIndex) {
+        const slots = Array(3).fill(null);
+        const pending = [];
+        for (const row of rows) {
+          const id = typeof row === "string" ? row : row?.itemHrid;
+          if (supplyCategory(id) !== expected) continue;
+          const idx = row && typeof row === "object" ? row.slotIndex : undefined;
+          if (Number.isInteger(idx) && idx >= 0 && idx < 3) slots[idx] = id;
+          else pending.push(id);
+        }
+        for (const id of pending) {
+          const idx = slots.indexOf(null);
+          if (idx >= 0) slots[idx] = id;
+        }
+        return slots;
+      }
+      return Array.from({ length: 3 }, (_, i) => {
         const row = gameEntry(rows, i);
         const id = typeof row === "string" ? row : row?.itemHrid;
         return supplyCategory(id) === expected ? id : null;
       });
+    };
     const actionSlot = (map, dict) => {
-      const src = map ?? dict;
+      const src = hasGameEntries(map) ? map : (dict ?? map);
       return src && typeof src === "object" ? gameEntry(src, combatAction) : null;
     };
-    const rawFood = [
-      raw.foodItemHrids,
-      raw.combatConsumables?.foodItemHrids,
-      raw.foodHrids,
-      actionSlot(raw.actionTypeFoodSlotsMap, raw.actionTypeFoodSlotsDict),
-      Array.isArray(raw.food) ? raw.food : raw.food?.[combatAction]
-    ].find(Array.isArray);
-    const rawDrinks = [
-      raw.drinkItemHrids,
-      raw.combatConsumables?.drinkItemHrids,
-      raw.drinkHrids,
-      actionSlot(raw.actionTypeDrinkSlotsMap, raw.actionTypeDrinkSlotsDict),
-      Array.isArray(raw.drinks) ? raw.drinks : raw.drinks?.[combatAction]
-    ].find(Array.isArray);
-    let food = rawFood ? readTypedSlots(rawFood, "food") : null;
-    let drinks = rawDrinks ? readTypedSlots(rawDrinks, "drinks") : null;
+    const pickSupplySlots = (candidates, expected) => {
+      let firstPresent = null;
+      for (const candidate of candidates) {
+        if (!candidate || typeof candidate !== "object") continue;
+        if (
+          !Array.isArray(candidate) &&
+          !isGameMap(candidate) &&
+          !Object.keys(candidate).some((k) => /^[0-2]$/.test(k))
+        )
+          continue;
+        const parsed = readTypedSlots(candidate, expected);
+        if (parsed.some(Boolean)) return parsed;
+        if (!firstPresent) firstPresent = parsed;
+      }
+      return firstPresent;
+    };
+    let food = pickSupplySlots(
+      [
+        raw.foodItemHrids,
+        raw.combatConsumables?.foodItemHrids,
+        raw.foodHrids,
+        actionSlot(raw.actionTypeFoodSlotsMap, raw.actionTypeFoodSlotsDict),
+        Array.isArray(raw.food) ? raw.food : raw.food?.[combatAction]
+      ],
+      "food"
+    );
+    let drinks = pickSupplySlots(
+      [
+        raw.drinkItemHrids,
+        raw.combatConsumables?.drinkItemHrids,
+        raw.drinkHrids,
+        actionSlot(raw.actionTypeDrinkSlotsMap, raw.actionTypeDrinkSlotsDict),
+        Array.isArray(raw.drinks) ? raw.drinks : raw.drinks?.[combatAction]
+      ],
+      "drinks"
+    );
     if (Array.isArray(raw.combatConsumables)) {
       const mixed = mixedCombatSlots(raw.combatConsumables, supplyCategory);
       if (!food || (!food.some(Boolean) && mixed.food.some(Boolean))) food = mixed.food;
       if (!drinks || (!drinks.some(Boolean) && mixed.drinks.some(Boolean))) drinks = mixed.drinks;
     }
-    const generalLoadout = isLoadout && raw.actionTypeHrid !== combatAction;
+    const actionType = raw.actionTypeHrid == null ? "" : raw.actionTypeHrid;
+    const generalLoadout = isLoadout && actionType !== combatAction;
     if (generalLoadout) {
       if (food && !food.some(Boolean)) food = null;
       if (drinks && !drinks.some(Boolean)) drinks = null;
     }
     const combatRules = !generalLoadout;
-    const isCombatLoadout = isLoadout && raw.actionTypeHrid === combatAction;
+    const isCombatLoadout = isLoadout && actionType === combatAction;
     const hasNullMap = (keys) =>
       combatRules && keys.some((k) => Object.prototype.hasOwnProperty.call(raw, k) && raw[k] === null);
     const abilityRules =
@@ -1467,8 +1532,9 @@
           raw.combatConsumables?.consumableCombatTriggersMap ??
           raw.triggerMap)) ||
       (hasNullMap(["consumableCombatTriggersMap", "consumableCombatTriggersDict"]) ? {} : false);
+    const readAbilities = Array.isArray(raw.equippedAbilities) && (!generalLoadout || bySlot.size > 0);
     const setup = readCombatSlots(
-      Array.isArray(raw.equippedAbilities) && ((i) => bySlot.get(i)),
+      readAbilities && ((i) => bySlot.get(i)),
       food,
       drinks,
       abilityRules,
@@ -1476,7 +1542,7 @@
       isCombatLoadout
     );
     if (isLoadout) {
-      if (!raw.hasLoadout || !["/action_types/combat", ""].includes(raw.actionTypeHrid)) return null;
+      if (!raw.hasLoadout || !["/action_types/combat", ""].includes(actionType)) return null;
       const config = {
         ...(raw.wearableItemMap && { equipment }),
         ...setup,
@@ -1564,7 +1630,8 @@
       actionTypeDrinkSlotsMap: p.actionTypeDrinkSlotsMap ?? row.actionTypeDrinkSlotsMap,
       abilityCombatTriggersMap: p.abilityCombatTriggersMap ?? row.abilityCombatTriggersMap,
       consumableCombatTriggersMap: p.consumableCombatTriggersMap ?? row.consumableCombatTriggersMap,
-      triggerMap: p.triggerMap ?? row.triggerMap
+      triggerMap: p.triggerMap ?? row.triggerMap,
+      slottedTalismans: p.slottedTalismans ?? row.slottedTalismans
     };
     return readFragment(game, raw, false, observedAt);
   }

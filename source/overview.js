@@ -182,8 +182,18 @@
     const modelWithBadges = React.cloneElement(model, null, updated);
     const equipmentWithBadges = React.cloneElement(equipment, null, children(React, equipment)
       .map(entry => hasClass(entry, "playerModel") ? modelWithBadges : entry));
+    // Keep an empty hidden buttonsContainer anchor inside setup so third-party scripts
+    // (e.g. MWI Sunrishe Toolkit) insert their action row inside selectedLoadout instead of
+    // falling back to selectedLoadout.insertAdjacentElement('afterend', ...) and duplicating forever.
+    const buttonsAnchor = React.createElement("div", {
+      key: "mwi-buttons-anchor",
+      className: "mwi-overview-buttons-anchor LoadoutsPanel_buttonsContainer__mwiAnchor",
+      hidden: true,
+      "aria-hidden": true
+    });
     const sections = children(React, setup).filter(entry => !hasClass(entry, "buttonsContainer"))
       .map(entry => hasClass(entry, "equipment") ? equipmentWithBadges : entry);
+    sections.push(buttonsAnchor);
     return React.cloneElement(setup, null, sections);
   }
 

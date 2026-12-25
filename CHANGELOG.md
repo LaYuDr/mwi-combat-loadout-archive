@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.35] - 2026-12-25
+
+### Changed
+
+- 修复与 MWI Sunrishe Toolkit 的「生成配装名片」按钮无限重复冲突并在总览与虚拟预览中隐藏其无效注入行，同时同步最新规划助手游戏数据读取模块。
+
 ## [0.2.34] - 2026-12-24
 
 ### Changed

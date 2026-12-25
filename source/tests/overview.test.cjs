@@ -107,7 +107,14 @@ test("the overview reuses one native editor per loadout and renders its cache ba
   assert.equal(h.controller.state.selectedCharacterLoadoutId, null);
   const firstSlots = first.slots.render();
   assert.equal(h.find(firstSlots, node => node?.props?.className === "mwi-overview-requirement").props.title, "装备需求等级 1250");
-  assert.equal(h.find(firstSlots, node => node?.props?.className?.includes("buttonsContainer")), undefined);
+  const btnAnchor = h.find(firstSlots, node => node?.props?.className?.includes("buttonsContainer"));
+  assert.ok(btnAnchor, "empty hidden buttonsContainer anchor prevents third-party duplicate injection");
+  assert.equal(btnAnchor.props.hidden, true);
+  assert.equal([btnAnchor.props.children].flat(Infinity).filter(Boolean).length, 0);
+  assert.equal(h.find(btnAnchor, node => node?.type === "button"), undefined);
+  const overviewCss = fs.readFileSync(require.resolve("../overview.css"), "utf8");
+  assert.match(overviewCss, /\[data-mwi-loadout-overview\]\s+\.mst-eds-loadout-actions/);
+  assert.match(overviewCss, /\.mwi-virtual-native\s+\.mst-eds-loadout-actions/);
   assert.equal(h.chunks.length, 0);
   assert.deepEqual(Object.keys(h.webpack.m), []);
   assert.deepEqual(Object.keys(h.webpack.c), ["0", "1"]);
