@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.35
+// @version      0.2.36
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -6005,7 +6005,7 @@
     return undefined;
   }
 
-  function extractGameLoadouts(source, items, abilities, talismanById = null) {
+  function extractGameLoadouts(source, items, abilities, talismanById = null, globalTriggerDict = null) {
     if (!source || typeof source !== "object") return undefined;
     const ca = "/action_types/combat";
     const lv = new Map((abilities || []).map((r) => [r.abilityHrid, r.level]));
@@ -6068,11 +6068,16 @@
           const h = gameEntry(e.abilityMap, i);
           return { abilityHrid: h, level: Math.max(1, lv.get(h) || 1) };
         });
+      const abRules = hasGameEntries(e.abilityCombatTriggersMap)
+        ? e.abilityCombatTriggersMap
+        : hasGameEntries(globalTriggerDict)
+          ? globalTriggerDict
+          : e.abilityCombatTriggersMap;
       const setup = readCombatSlots(
         abAt,
         e.foodItemHrids,
         e.drinkItemHrids,
-        e.abilityCombatTriggersMap,
+        abRules,
         e.consumableCombatTriggersMap,
         true
       );
@@ -6099,7 +6104,23 @@
     return rec || !rows.length ? picked : undefined;
   }
 
-  function extractLabyrinthProfile(state, character, items, abilities, talismanById = null) {
+  function countGameLoadouts(source) {
+    if (!source || typeof source !== "object") return undefined;
+    let total = 0,
+      seen = false;
+    const rows = gameEntries(source);
+    for (const [k, e] of rows) {
+      if (!e || typeof e !== "object") continue;
+      const id = +(e.id ?? k);
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      if (typeof e.name !== "string" && (!e.wearableMap || typeof e.wearableMap !== "object")) continue;
+      seen = true;
+      total++;
+    }
+    return seen || !rows.length ? total : undefined;
+  }
+
+  function extractLabyrinthProfile(state, character, items, abilities, talismanById = null, combatLoadouts = null) {
     const resolvedTalismanById = talismanById ?? extractCharacterTalismans(state).talismanById;
     const num = (v) => {
       if (typeof v === "number" && Number.isFinite(v)) return v;
@@ -6224,6 +6245,12 @@
     };
     const loadoutDict = state?.characterLoadoutDict ?? state?.characterLoadoutMap ?? null;
     const globalTriggerDict = state?.abilityCombatTriggersDict ?? state?.abilityCombatTriggersMap ?? null;
+    const combatLoadoutIds = new Set();
+    for (const lo of Array.isArray(combatLoadouts) ? combatLoadouts : []) {
+      const cid = Number(lo?.id);
+      if (Number.isSafeInteger(cid) && cid > 0) combatLoadoutIds.add(cid);
+    }
+    const loadoutIds = {};
     const loadouts = {};
     const assignedLoadoutIds = new Set();
     const skipThresholds = {};
@@ -6248,8 +6275,13 @@
         if (rawLoadout && rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "") {
           continue;
         }
-        assignedLoadoutIds.add(Math.floor(loadoutId));
+        const lid = Math.floor(loadoutId);
+        assignedLoadoutIds.add(lid);
         detected = true;
+        if (combatLoadoutIds.has(lid)) {
+          loadoutIds[monsterHrid] = lid;
+          continue;
+        }
         if (!rawLoadout) continue;
         const equipment = {};
         let th = false;
@@ -6293,15 +6325,10 @@
         const rawTrigEntries = gameEntries(rawTrigMap, true);
         const triggerMap = {};
         if (rawTrigEntries.length > 0) {
-          for (const [k, v] of rawTrigEntries) {
-            if (!String(k).startsWith("/abilities/")) continue;
-            triggerMap[String(k)] = copyGameTriggers(v);
-          }
           for (const ab of abList) {
             if (!ab.abilityHrid) continue;
-            if (!Object.hasOwn(triggerMap, ab.abilityHrid)) {
-              triggerMap[ab.abilityHrid] = [];
-            }
+            const val = gameEntry(rawTrigMap, ab.abilityHrid);
+            triggerMap[ab.abilityHrid] = Array.isArray(val) ? copyGameTriggers(val) : [];
           }
         } else if (globalTriggerDict) {
           for (const ab of abList) {
@@ -6318,7 +6345,7 @@
           rawLoadout.slottedTalismans
         );
         loadouts[monsterHrid] = {
-          loadoutId: Math.floor(loadoutId),
+          loadoutId: lid,
           name: String(rawLoadout.name || ""),
           equipment,
           abilities: abList,
@@ -6376,7 +6403,8 @@
       crates,
       ...(cratesDetected ? { cratesDetected: true } : {}),
       ...(teaCrateDetected ? { teaCrateDetected: true } : {}),
-      loadouts,
+      ...(Object.keys(loadoutIds).length > 0 ? { loadoutIds } : {}),
+      ...(Object.keys(loadouts).length > 0 ? { loadouts } : {}),
       ...(Object.keys(skillingLoadouts).length > 0 ? { skillingLoadouts } : {}),
       ...(assignedLoadoutIds.size > 0 ? { assignedLoadoutCount: Math.min(10, assignedLoadoutIds.size) } : {}),
       skipThresholds
@@ -6618,18 +6646,20 @@
     const pickMap = (a, b) => (hasGameEntries(a) ? a : (b ?? a));
     const foodSlots = pickMap(state.actionTypeFoodSlotsDict, state.actionTypeFoodSlotsMap);
     const drinkSlots = pickMap(state.actionTypeDrinkSlotsDict, state.actionTypeDrinkSlotsMap);
+    const globalTriggerDict = pickMap(state.abilityCombatTriggersDict, state.abilityCombatTriggersMap);
     const currentCombat = readCombatSlots(
       abilityRows && ((slot) => equippedAbilities.get(slot)),
       foodSlots && (gameEntry(foodSlots, combatAction) ?? []),
       drinkSlots && (gameEntry(drinkSlots, combatAction) ?? []),
-      pickMap(state.abilityCombatTriggersDict, state.abilityCombatTriggersMap),
+      globalTriggerDict,
       pickMap(state.consumableCombatTriggersDict, state.consumableCombatTriggersMap)
     );
     const { talismanById, talismans, slottedTalismans, hasSource: hasTalismans } = extractCharacterTalismans(state);
-    const labyrinth = extractLabyrinthProfile(state, character, items, abilities, talismanById);
     const native = state.characterLoadoutDict ?? state.characterLoadoutMap;
     const source = hasGameEntries(native) ? native : (readNativeLoadoutPanel(character.id) ?? native);
-    const loadouts = extractGameLoadouts(source, items, abilities, talismanById);
+    const loadouts = extractGameLoadouts(source, items, abilities, talismanById, globalTriggerDict);
+    const totalLoadoutCount = countGameLoadouts(source);
+    const labyrinth = extractLabyrinthProfile(state, character, items, abilities, talismanById, loadouts);
     const ach = extractCharacterAchievements(state, character);
     const ownerProof = computeOwnerProof(host, state, character);
     const rawGameMode =
@@ -6663,6 +6693,7 @@
       items,
       ...(hasTalismans ? { slottedTalismans, talismans } : {}),
       ...(loadouts ? { loadouts } : {}),
+      ...(totalLoadoutCount !== undefined ? { totalLoadoutCount } : {}),
       ...(currentCombat ? { currentCombat } : {}),
       abilities,
       rooms: levels(state.characterHouseRoomDict ?? state.characterHouseRoomMap, "houseRoomHrid"),

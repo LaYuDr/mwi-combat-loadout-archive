@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.36] - 2026-12-26
+
+### Changed
+
+- 同步规划助手快照读取器，补充采集玩家总配装数量
+
 ## [0.2.35] - 2026-12-25
 
 ### Changed
