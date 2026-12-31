@@ -8,6 +8,7 @@ const pass = text => { results.push(text); console.log("PASS " + text); };
 async function main() {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.MWI_ARCHIVE_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" });
   try {
+    await require("./talisman_browser.cjs")(browser, read("mwi_combat_loadout_archive.user.js"), fixture, pass);
     const context = await browser.newContext({ viewport: { width: 1440, height: 1080 }, acceptDownloads: true });
     const requests = [], errors = [];
     await context.route("**/*", route => { requests.push(route.request().url()); return route.fulfill({ contentType: "text/html", body: fixture }); });

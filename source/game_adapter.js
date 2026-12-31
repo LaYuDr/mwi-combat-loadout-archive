@@ -101,6 +101,23 @@
     if (change.kind === "setting") return value ? "指定强化等级" : "使用最高强化等级";
     if (change.kind.endsWith("_trigger")) return triggersText(ctx, value);
     if (!value) return "空槽";
+    if (change.kind === "talisman") {
+      if (value.unavailable) return "当前符石未知";
+      const skilling = value.talismanTypeHrid === "/talisman_types/skilling";
+      const type = value.talismanTypeHrid === "/talisman_types/combat" ? "战斗" :
+        skilling ? "生活" : value.talismanTypeHrid.split("/").pop();
+      const labels = value.modifiers.map(mod => {
+        const tail = mod.hrid.split("/").pop();
+        let label = translate(ctx, "talismanModifierNames", mod.hrid);
+        if (label === tail) {
+          const stat = tail.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+          label = translate(ctx, skilling ? "noncombatStats" : "combatStats", stat);
+          if (label === stat) label = tail;
+        }
+        return `${label} G${mod.grade}`;
+      });
+      return `${type} · ${labels.join("、")}`;
+    }
     if (typeof value === "string") return translate(ctx, change.kind === "ability" ? "abilityNames" : "itemNames", value);
     return translate(ctx, "itemNames", value.itemHrid) + (Object.hasOwn(value, "enhancementLevel") ? ` +${value.enhancementLevel}` : "（最高强化）");
   }
@@ -118,6 +135,12 @@
       fibers(input, props => props.checked === !ctx.raw.useExactEnhancement &&
         typeof props.label === "string" && /最高|Highest/i.test(props.label)))?.closest("label") || ctx.details.querySelectorAll(selector("metadata"))[3] || ctx.setup;
     const kind = change.kind.replace(/_trigger$/, "");
+    if (kind === "talisman") {
+      const slots = [...ctx.setup.querySelectorAll(selector("playerModel") + " > *")];
+      const hits = slots.filter(el => fibers(el, props =>
+        props.slotIndex === change.slot && Object.hasOwn(props, "currentTalisman")));
+      return hits.length === 1 ? hits[0] : null;
+    }
     if (kind === "equipment") {
       const slots = ctx.setup.querySelector(selector("playerModel"));
       if (!slots) return null;

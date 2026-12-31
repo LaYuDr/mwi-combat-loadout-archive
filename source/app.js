@@ -31,6 +31,7 @@
   let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
   let cachedDiffKey = "", cachedPlan = null, cachedItemMap = null, cachedAbilityMap = null, pickerFrame = 0;
+  let cachedTalismans = "";
   let lastPanel = null, lastRawRef = null, lastRawJson = "", lastCharacterId = 0;
   let lastRenderedPlan = null, lastRenderedKey = "", lastMissing = 0;
   let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null, simCopyTimer = null;
@@ -140,6 +141,7 @@
     cachedPlan = null;
     cachedItemMap = null;
     cachedAbilityMap = null;
+    cachedTalismans = "";
     if (pickerFrame) { cancelAnimationFrame(pickerFrame); pickerFrame = 0; }
   }
   function currentContext() {
@@ -340,6 +342,15 @@
       if (suppress) { suppress = false; event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
   }
+  // A reroll can change the active grades without changing the loadout or Map identity.
+  function talismanKey(props, raw, row = selected()) {
+    if (!row?.snapshot?.raw?.sceneTalismanTargets?.length) return "";
+    const inventory = props?.characterTalismanMap;
+    const slots = raw.talismanIdMap;
+    const rolls = inventory instanceof Map ? inventory : Object.entries(inventory || {});
+    return safeRawJson([slots instanceof Map ? Array.from(slots) : slots, Boolean(inventory),
+      Array.from(rolls, ([key, v]) => [v?.id ?? key, v?.talismanTypeHrid, v?.modifiers])]);
+  }
   function planOptions(ctx) {
     const catalog = app.Overview?.clientData?.() || null;
     return {
@@ -347,6 +358,7 @@
       abilityDetails: catalog?.abilities || null,
       comparatorDetails: catalog?.comparators || null,
       characterItemMap: ctx.props?.characterItemMap instanceof Map ? ctx.props.characterItemMap : null,
+      characterTalismanMap: ctx.props?.characterTalismanMap,
       characterAbilityMap: ctx.props?.characterAbilityMap instanceof Map ? ctx.props.characterAbilityMap : null,
       characterSkillMap: ctx.props?.characterSkillMap instanceof Map ? ctx.props.characterSkillMap : null,
       canUpdateSlot: typeof ctx.props?.updateLoadoutSlotHandler === "function",
@@ -355,13 +367,15 @@
   }
   function currentPlan(ctx, row) {
     const options = planOptions(ctx);
+    const talismans = talismanKey(ctx.props, ctx.rawRef || ctx.raw, row);
     const key = `${ctx.scope}|${last}|${row.id}|${row.revision}|${options.itemDetails ? 1 : 0}|${options.canUpdateSlot ? 1 : 0}|${options.canUpdateOptions ? 1 : 0}`;
-    if (key !== cachedDiffKey || !cachedPlan ||
+    if (key !== cachedDiffKey || !cachedPlan || talismans !== cachedTalismans ||
         cachedItemMap !== options.characterItemMap || cachedAbilityMap !== options.characterAbilityMap) {
       cachedPlan = Core.planApply(ctx.raw, row.snapshot, options);
       cachedDiffKey = key;
       cachedItemMap = options.characterItemMap;
       cachedAbilityMap = options.characterAbilityMap;
+      cachedTalismans = talismans;
     }
     return cachedPlan;
   }
@@ -1498,7 +1512,8 @@
     const rawRef = props.characterLoadoutDict?.[context.raw.id];
     if (!rawRef || rawRef !== lastRawRef) return false;
     if (safeRawJson(rawRef) !== lastRawJson) return false;
-    if (selected() && (props.characterItemMap !== cachedItemMap || props.characterAbilityMap !== cachedAbilityMap)) return false;
+    if (selected() && (props.characterItemMap !== cachedItemMap || props.characterAbilityMap !== cachedAbilityMap ||
+        talismanKey(props, rawRef) !== cachedTalismans)) return false;
     if (highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
         highlightedSlots.some(node => !node.isConnected) || hasDisconnectedMarker() ||
         unresolved.some(change => Adapter.target(context, change))) return false;
@@ -1541,7 +1556,8 @@
         clearPendingApply();
       }
       if (last !== fingerprint || recovered ||
-          (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap)) ||
+          (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap ||
+            talismanKey(ctx.props, ctx.rawRef || ctx.raw) !== cachedTalismans)) ||
           highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
           hasDisconnectedMarker() || unresolved.some(change => Adapter.target(ctx, change))) {

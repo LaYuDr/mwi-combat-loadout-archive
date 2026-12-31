@@ -582,6 +582,102 @@ test("planApply orders setting -> pouch -> 2H/off-hand -> gear -> abilities -> c
   assert.deepEqual(finalPlan.blockedSteps.map(s => s.key), ["equipment:head"]);
 });
 
+const stone = (slotIndex = 1, grade = 2) => ({
+  slotIndex, talismanTypeHrid: "/talisman_types/combat",
+  modifiers: [{ hrid: "/talisman_modifiers/smite", grade }]
+});
+const combatPlayer = slottedTalismans => ({
+  name: "Demo", equipment: { belt: { itemHrid: "/items/talisman_belt", enhancementLevel: 0 } },
+  abilities: [], food: [], drinks: [], triggerMap: {}, slottedTalismans
+});
+const imported = (slots, current = raw()) => Core.importSolo({
+  format: "mwi-vue-solo", version: 2, player: combatPlayer(slots)
+}, current, 71);
+
+test("solo and selected group imports retain only portable active talisman targets", () => {
+  const current = { ...raw(), talismanIdMap: { 1: 8 } };
+  const player = combatPlayer([{ ...stone(2), id: 99, pendingModifiers: stone(1, 5).modifiers }, stone()]);
+  const group = { format: "mwi-vue-group", version: 2, players: [combatPlayer([stone(1, 6)]), player] };
+  const target = Core.importSolo(JSON.stringify(group), current, 71, "2");
+  assert.deepEqual(target.sceneTalismanTargets, [stone(), stone(2)]);
+  assert.deepEqual(imported(player.slottedTalismans, current), target);
+  assert.deepEqual(current.talismanIdMap, { 1: 8 });
+  assert.equal(target.talismanIdMap, undefined);
+  const saved = Core.validateSnapshot(JSON.parse(JSON.stringify(Core.snapshot(target))));
+  const characterSkillMap = new Map(["stamina", "intelligence", "attack", "melee", "defense", "ranged", "magic"]
+    .map(skill => [`/skills/${skill}`, { level: 80 }]));
+  const exported = Core.exportSimulator(saved.raw, "Demo", "vue", { characterSkillMap });
+  assert.deepEqual(JSON.parse(exported.text).player.slottedTalismans, [stone(), stone(2)]);
+});
+
+test("missing or empty simulator targets never request a clear, malformed targets cannot be saved", () => {
+  const current = { ...raw(), talismanIdMap: { 1: 9 } };
+  for (const slots of [undefined, null, []]) {
+    const target = imported(slots, current);
+    assert.equal(target.sceneTalismanTargets, undefined);
+    assert.deepEqual(target.talismanIdMap, current.talismanIdMap);
+  }
+  for (const bad of [{}, [null], [stone(), stone()], [stone(0)], [stone(7)], [stone(1, 0)], [stone(1, 7)],
+    [{ ...stone(), modifiers: [] }], [{ ...stone(), modifiers: [{ hrid: "/items/coin", grade: 2 }] }],
+    [{ ...stone(), talismanTypeHrid: "bad" }]]) {
+    assert.throws(() => imported(bad), /符石/);
+    assert.throws(() => Core.validateSnapshot({ schemaVersion: 1, raw: { ...current, sceneTalismanTargets: bad } }), /符石/);
+  }
+});
+
+test("talisman differences use the assigned native slot and active rolls, never an automatic action", () => {
+  const targetStone = stone();
+  targetStone.modifiers.push({ hrid: "/talisman_modifiers/echo", grade: 3 });
+  const target = Core.snapshot(imported([targetStone]));
+  const current = imported([]);
+  current.talismanIdMap = { 1: 8 };
+  const matching = { ...targetStone, id: 9, slotIndex: 0, modifiers: [...targetStone.modifiers].reverse() };
+  const other = { ...stone(1, 5), id: 8, pendingModifiers: matching.modifiers };
+  const characterTalismanMap = new Map([[8, other], [9, matching]]);
+  const options = { characterTalismanMap };
+  const plan = Core.planApply(current, target, options);
+  assert.deepEqual(plan.changes.map(x => [x.kind, x.slot]), [["talisman", 1]]);
+  assert.equal(plan.actionableCount, 0);
+  assert.equal(plan.nextStep, null);
+  assert.equal(plan.blockedSteps.length, 1);
+  assert.equal(plan.blockedSteps[0].payload, undefined);
+  assert.match(plan.blockedSteps[0].blockedReason, /手动/);
+  assert.equal(Core.diff(current, target).length, 1);
+  current.talismanIdMap = { 1: 9, 2: 8 };
+  assert.deepEqual(Core.diff(current, target, options), []);
+  assert.deepEqual(Core.planApply(current, target, options).changes, []);
+  matching.modifiers[0].grade++;
+  assert.equal(Core.diff(current, target, options).length, 1);
+  matching.modifiers[0].grade--;
+  matching.talismanTypeHrid = "/talisman_types/skilling";
+  assert.equal(Core.diff(current, target, options).length, 1);
+});
+
+test("ambiguous or missing stones stay manual, including on a native Map-backed loadout", () => {
+  const target = Core.snapshot(imported([{ ...stone(), id: 999 }]));
+  const current = { ...imported([]), talismanIdMap: new Map([[1, 7]]) };
+  const options = { characterTalismanMap: { 21: stone(), 22: stone() } };
+  const pending = Core.planApply(current, target, options);
+  assert.equal(pending.changes[0].from.unavailable, true);
+  assert.match(pending.blockedSteps[0].blockedReason, /2 颗匹配/);
+  assert.equal(pending.nextStep, null);
+  current.talismanIdMap.set(1, 22);
+  assert.deepEqual(Core.diff(current, target, options), []);
+  assert.match(Core.planApply(current, target).blockedSteps[0].blockedReason, /未读取/);
+  current.talismanIdMap.clear();
+  assert.equal(Core.diff(current, target, options)[0].from, null);
+});
+
+test("a manual talisman difference leaves every existing equipment and trigger step intact", () => {
+  const current = raw();
+  const plain = Core.planApply(current, Core.snapshot(imported([])));
+  const mixed = Core.planApply(current, Core.snapshot(imported([stone()])));
+  assert.ok(plain.actionableCount > 0);
+  assert.deepEqual(mixed.steps.filter(step => step.kind !== "talisman"), plain.steps);
+  assert.deepEqual(mixed.nextStep, plain.nextStep);
+  assert.equal(mixed.actionableCount, plain.actionableCount);
+});
+
 test("belt equipment slot supports diffing, modern/legacy import-export, and planApply", () => {
   assert.equal(Core.EQUIPMENT.belt, "腰带");
   const current = raw();
