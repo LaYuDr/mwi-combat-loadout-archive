@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         配装助手
 // @namespace    https://mwi-combatsi-mulator.pages.dev/loadout-archive
-// @version      0.2.36
+// @version      0.2.37
 // @author       柆雨
 // @homepageURL  https://github.com/LaYuDr/mwi-combat-loadout-archive
 // @supportURL   https://github.com/LaYuDr/mwi-combat-loadout-archive/issues
@@ -77,6 +77,30 @@
     if (!Number.isSafeInteger(level) || level > 1000) throw Error("装备强化等级无法识别。");
     return { itemHrid: match[2], enhancementLevel: level };
   }
+  // Match planner-game-reader's limits. IDs and pending rolls aren't portable.
+  function talismanRoll(value) {
+    if (!hrid(value?.talismanTypeHrid, "talisman_types") || !Array.isArray(value.modifiers) ||
+        !value.modifiers.length || value.modifiers.length > 8) return null;
+    const modifiers = [];
+    for (const mod of value.modifiers) {
+      if (!hrid(mod?.hrid, "talisman_modifiers") || !Number.isInteger(mod.grade) ||
+          mod.grade < 1 || mod.grade > 6) return null;
+      modifiers.push({ hrid: mod.hrid, grade: mod.grade });
+    }
+    modifiers.sort((a, b) => a.hrid === b.hrid ? a.grade - b.grade : a.hrid < b.hrid ? -1 : 1);
+    return { talismanTypeHrid: value.talismanTypeHrid, modifiers };
+  }
+  function talismanTargets(slots) {
+    if (!Array.isArray(slots) || slots.length > 6) throw Error("符石列表格式无法识别。");
+    const seen = new Set();
+    return slots.map(slot => {
+      const index = slot?.slotIndex, roll = talismanRoll(slot);
+      if (!Number.isInteger(index) || index < 1 || index > 6 || seen.has(index) || !roll)
+        throw Error("符石槽位重复或词条、等级无效。请检查配装文件。");
+      seen.add(index);
+      return { slotIndex: index, ...roll };
+    }).sort((a, b) => a.slotIndex - b.slotIndex);
+  }
   function validate(raw) {
     if (!object(raw) || !Number.isSafeInteger(raw.id) || raw.id <= 0 || typeof raw.name !== "string" ||
         !(raw.actionTypeHrid === "" || raw.actionTypeHrid === null || hrid(raw.actionTypeHrid, "action_types")) ||
@@ -116,7 +140,11 @@
         }
       }
     }
-    return copy(raw);
+    if (raw.talismanIdMap instanceof Map) raw = { ...raw, talismanIdMap: Object.fromEntries(raw.talismanIdMap) };
+    const result = copy(raw);
+    if (Object.hasOwn(result, "sceneTalismanTargets"))
+      result.sceneTalismanTargets = talismanTargets(result.sceneTalismanTargets);
+    return result;
   }
   function name(value) {
     const result = String(value || "").trim();
@@ -261,6 +289,12 @@
         !Array.isArray(player.abilities) || player.abilities.length > 5 ||
         !Array.isArray(player.food) || !Array.isArray(player.drinks) || !object(player.triggerMap))
       throw Error("配装中的装备、技能、消耗品或触发条件不完整，未导入。");
+    delete raw.sceneTalismanTargets;
+    const targets = talismanTargets(player.slottedTalismans ?? []);
+    if (targets.length) {
+      delete raw.talismanIdMap;
+      raw.sceneTalismanTargets = targets;
+    }
     raw.wearableMap = {};
     const slots = new Set();
     for (const [key, gear] of Object.entries(player.equipment)) {
@@ -343,6 +377,10 @@
     const player = { id: "1", name: String(props?.characterInfo?.name || title), selected: true,
       levels, skillExperience, equipment: modernEquipment, food, drinks, abilities, triggerMap,
       abilityLevels, abilityLevelMap: abilityLevels, houseRooms: {}, guildBuffs: {}, achievements: {}, combatScrolls: {} };
+    if (raw.sceneTalismanTargets?.length) {
+      if (target === "vue") player.slottedTalismans = raw.sceneTalismanTargets;
+      else warnings.push("此格式未导出符石，请在目标站核对");
+    }
     let payload;
     if (target === "shykai") {
       const equipmentList = Object.entries(gear).filter(([, value]) => value).map(([slot, value]) => ({
@@ -438,6 +476,33 @@
     const intel = characterSkillMap.get("/skills/intelligence")?.level;
     if (!Number.isFinite(intel)) return true;
     return intel >= (ABILITY_SLOT_LEVELS[slot] || 1);
+  }
+  function talismanChanges(current, targets, inventory) {
+    if (!targets?.length) return [];
+    const rolls = new Map(), matches = new Map();
+    for (const [key, value] of inventory instanceof Map ? inventory : Object.entries(inventory || {})) {
+      const id = Number(value?.id ?? key), roll = talismanRoll(value);
+      if (Number.isSafeInteger(id) && id > 0 && roll) rolls.set(id, roll);
+    }
+    for (const [id, roll] of rolls) {
+      const signature = stable(roll);
+      if (!matches.has(signature)) matches.set(signature, []);
+      matches.get(signature).push(id);
+    }
+    const changes = [];
+    for (const { slotIndex: slot, ...to } of targets) {
+      // Compare the native preset, not the stone equipped on the character right now.
+      const id = current.talismanIdMap?.[slot];
+      const empty = current.talismanIdMap && (id == null || Number(id) === 0);
+      const from = empty ? null : rolls.get(Number(id)) || { unavailable: true };
+      const signature = stable(to);
+      if (stable(from) === signature) continue;
+      const ids = matches.get(signature) || [];
+      const hint = !inventory ? "未读取到符石列表" : ids.length === 1 ? `匹配 #${ids[0]}` :
+        ids.length ? `有 ${ids.length} 颗匹配` : "未找到相同词条";
+      changes.push({ kind: "talisman", slot, label: `符石 ${slot}`, from, to, manualHint: `${hint}，请手动选择` });
+    }
+    return changes;
   }
   function diffValidated(a, b, options = null, preindexedOwned = undefined) {
     const changes = [];
@@ -585,6 +650,7 @@
       add("equipment", key, EQUIPMENT[key] || key, from, to);
     }
     if (combat) {
+      changes.push(...talismanChanges(a, b.sceneTalismanTargets, options?.characterTalismanMap));
       const a1 = a.abilityMap[1] || null, b1 = b.abilityMap[1] || null;
       add("ability", 1, "技能 1", a1, b1);
       addTrigger("ability_trigger", 1, "技能 1 · 触发条件", a1 ? a.abilityCombatTriggersMap?.[a1] || [] : [], b1 ? b.abilityCombatTriggersMap?.[b1] || [] : []);
@@ -689,6 +755,7 @@
       itemDetails,
       comparatorDetails,
       characterItemMap,
+      characterTalismanMap: options?.characterTalismanMap,
       characterSkillMap
     }, owned);
     const ae = equipment(a);
@@ -712,6 +779,11 @@
     };
 
     for (const change of changes) {
+      if (change.kind === "talisman") {
+        rawSteps.push({ key: `talisman:${change.slot}`, kind: change.kind, slot: change.slot,
+          label: change.label, change, priority: 90, status: "blocked", blockedReason: change.manualHint });
+        continue;
+      }
       if (change.kind === "setting") {
         const blockedReason = !canUpdateOptions ? "当前页面暂不支持修改配装选项" : "";
         rawSteps.push({
@@ -1022,6 +1094,23 @@
     if (change.kind === "setting") return value ? "指定强化等级" : "使用最高强化等级";
     if (change.kind.endsWith("_trigger")) return triggersText(ctx, value);
     if (!value) return "空槽";
+    if (change.kind === "talisman") {
+      if (value.unavailable) return "当前符石未知";
+      const skilling = value.talismanTypeHrid === "/talisman_types/skilling";
+      const type = value.talismanTypeHrid === "/talisman_types/combat" ? "战斗" :
+        skilling ? "生活" : value.talismanTypeHrid.split("/").pop();
+      const labels = value.modifiers.map(mod => {
+        const tail = mod.hrid.split("/").pop();
+        let label = translate(ctx, "talismanModifierNames", mod.hrid);
+        if (label === tail) {
+          const stat = tail.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+          label = translate(ctx, skilling ? "noncombatStats" : "combatStats", stat);
+          if (label === stat) label = tail;
+        }
+        return `${label} G${mod.grade}`;
+      });
+      return `${type} · ${labels.join("、")}`;
+    }
     if (typeof value === "string") return translate(ctx, change.kind === "ability" ? "abilityNames" : "itemNames", value);
     return translate(ctx, "itemNames", value.itemHrid) + (Object.hasOwn(value, "enhancementLevel") ? ` +${value.enhancementLevel}` : "（最高强化）");
   }
@@ -1039,6 +1128,12 @@
       fibers(input, props => props.checked === !ctx.raw.useExactEnhancement &&
         typeof props.label === "string" && /最高|Highest/i.test(props.label)))?.closest("label") || ctx.details.querySelectorAll(selector("metadata"))[3] || ctx.setup;
     const kind = change.kind.replace(/_trigger$/, "");
+    if (kind === "talisman") {
+      const containers = [...ctx.setup.querySelectorAll(`${selector("abilities")}, ${selector("talismans")}, ${selector("playerModel")}`)];
+      const hits = containers.flatMap(container => [...container.children]).filter(el => fibers(el, props =>
+        props.slotIndex === change.slot && Object.hasOwn(props, "currentTalisman")));
+      return hits.length === 1 ? hits[0] : null;
+    }
     if (kind === "equipment") {
       const slots = ctx.setup.querySelector(selector("playerModel"));
       if (!slots) return null;
@@ -7882,6 +7977,7 @@
   let filteredLists = new Map();
   let menuId = null, pickerHighlights = [], prefilledHighlights = [], diffOpen = false;
   let cachedDiffKey = "", cachedPlan = null, cachedItemMap = null, cachedAbilityMap = null, pickerFrame = 0;
+  let cachedTalismans = "";
   let lastPanel = null, lastRawRef = null, lastRawJson = "", lastCharacterId = 0;
   let lastRenderedPlan = null, lastRenderedKey = "", lastMissing = 0;
   let pendingApply = null, applyPollTimer = null, applyTimeoutTimer = null, simCopyTimer = null;
@@ -7991,6 +8087,7 @@
     cachedPlan = null;
     cachedItemMap = null;
     cachedAbilityMap = null;
+    cachedTalismans = "";
     if (pickerFrame) { cancelAnimationFrame(pickerFrame); pickerFrame = 0; }
   }
   function currentContext() {
@@ -8191,6 +8288,15 @@
       if (suppress) { suppress = false; event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
   }
+  // A reroll can change the active grades without changing the loadout or Map identity.
+  function talismanKey(props, raw, row = selected()) {
+    if (!row?.snapshot?.raw?.sceneTalismanTargets?.length) return "";
+    const inventory = props?.characterTalismanMap;
+    const slots = raw.talismanIdMap;
+    const rolls = inventory instanceof Map ? inventory : Object.entries(inventory || {});
+    return safeRawJson([slots instanceof Map ? Array.from(slots) : slots, Boolean(inventory),
+      Array.from(rolls, ([key, v]) => [v?.id ?? key, v?.talismanTypeHrid, v?.modifiers])]);
+  }
   function planOptions(ctx) {
     const catalog = app.Overview?.clientData?.() || null;
     return {
@@ -8198,6 +8304,7 @@
       abilityDetails: catalog?.abilities || null,
       comparatorDetails: catalog?.comparators || null,
       characterItemMap: ctx.props?.characterItemMap instanceof Map ? ctx.props.characterItemMap : null,
+      characterTalismanMap: ctx.props?.characterTalismanMap,
       characterAbilityMap: ctx.props?.characterAbilityMap instanceof Map ? ctx.props.characterAbilityMap : null,
       characterSkillMap: ctx.props?.characterSkillMap instanceof Map ? ctx.props.characterSkillMap : null,
       canUpdateSlot: typeof ctx.props?.updateLoadoutSlotHandler === "function",
@@ -8206,13 +8313,15 @@
   }
   function currentPlan(ctx, row) {
     const options = planOptions(ctx);
+    const talismans = talismanKey(ctx.props, ctx.rawRef || ctx.raw, row);
     const key = `${ctx.scope}|${last}|${row.id}|${row.revision}|${options.itemDetails ? 1 : 0}|${options.canUpdateSlot ? 1 : 0}|${options.canUpdateOptions ? 1 : 0}`;
-    if (key !== cachedDiffKey || !cachedPlan ||
+    if (key !== cachedDiffKey || !cachedPlan || talismans !== cachedTalismans ||
         cachedItemMap !== options.characterItemMap || cachedAbilityMap !== options.characterAbilityMap) {
       cachedPlan = Core.planApply(ctx.raw, row.snapshot, options);
       cachedDiffKey = key;
       cachedItemMap = options.characterItemMap;
       cachedAbilityMap = options.characterAbilityMap;
+      cachedTalismans = talismans;
     }
     return cachedPlan;
   }
@@ -9349,7 +9458,8 @@
     const rawRef = props.characterLoadoutDict?.[context.raw.id];
     if (!rawRef || rawRef !== lastRawRef) return false;
     if (safeRawJson(rawRef) !== lastRawJson) return false;
-    if (selected() && (props.characterItemMap !== cachedItemMap || props.characterAbilityMap !== cachedAbilityMap)) return false;
+    if (selected() && (props.characterItemMap !== cachedItemMap || props.characterAbilityMap !== cachedAbilityMap ||
+        talismanKey(props, rawRef) !== cachedTalismans)) return false;
     if (highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
         highlightedSlots.some(node => !node.isConnected) || hasDisconnectedMarker() ||
         unresolved.some(change => Adapter.target(context, change))) return false;
@@ -9392,7 +9502,8 @@
         clearPendingApply();
       }
       if (last !== fingerprint || recovered ||
-          (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap)) ||
+          (selected() && (ctx.props?.characterItemMap !== cachedItemMap || ctx.props?.characterAbilityMap !== cachedAbilityMap ||
+            talismanKey(ctx.props, ctx.rawRef || ctx.raw) !== cachedTalismans)) ||
           highlighted.some(node => !node.isConnected || !node.hasAttribute("data-mwi-scene-change")) ||
           highlightedSlots.some(node => !node.isConnected) ||
           hasDisconnectedMarker() || unresolved.some(change => Adapter.target(ctx, change))) {

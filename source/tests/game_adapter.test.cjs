@@ -68,4 +68,5 @@ test("ability targeting skips preceding talismans container sharing LoadoutsPane
     querySelectorAll: sel => sel.includes("abilities") ? [talismansBox, abilitiesBox] : []
   };
   assert.equal(context.MWILoadoutScenes.Adapter.target({ setup }, { kind: "ability", slot: 2 }), abilityEl);
+  assert.equal(context.MWILoadoutScenes.Adapter.target({ setup }, { kind: "talisman", slot: 1 }), talismanEl);
 });

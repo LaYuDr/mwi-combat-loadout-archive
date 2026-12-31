@@ -136,8 +136,8 @@
         typeof props.label === "string" && /最高|Highest/i.test(props.label)))?.closest("label") || ctx.details.querySelectorAll(selector("metadata"))[3] || ctx.setup;
     const kind = change.kind.replace(/_trigger$/, "");
     if (kind === "talisman") {
-      const slots = [...ctx.setup.querySelectorAll(selector("playerModel") + " > *")];
-      const hits = slots.filter(el => fibers(el, props =>
+      const containers = [...ctx.setup.querySelectorAll(`${selector("abilities")}, ${selector("talismans")}, ${selector("playerModel")}`)];
+      const hits = containers.flatMap(container => [...container.children]).filter(el => fibers(el, props =>
         props.slotIndex === change.slot && Object.hasOwn(props, "currentTalisman")));
       return hits.length === 1 ? hits[0] : null;
     }

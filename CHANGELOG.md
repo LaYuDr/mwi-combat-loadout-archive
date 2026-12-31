@@ -23,6 +23,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.37] - 2026-12-31
+
+### Changed
+
+- 导入战斗子方案时保留符石目标（槽位、类型、词条与等级），在差异清单中展示本地匹配提示并高亮定位符石槽，保持纯手动核对；备份与 Vue 格式导出同步保留符石目标（合并 PR #3 并适配真实游戏符石容器定位）。
+
 ## [0.2.36] - 2026-12-26
 
 ### Changed

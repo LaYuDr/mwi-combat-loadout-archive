@@ -41,8 +41,11 @@ module.exports = async function checkTalismans(browser, content, fixture, pass) 
     await panel.locator("ol").filter({ hasText: "smite G2" }).waitFor();
     assert.ok(await panel.getByRole("button", { name: /需手动处理/ }).isDisabled());
     await page.evaluate(() => {
+      const box = document.createElement("div");
+      box.className = "LoadoutsPanel_abilities__fixture";
       const cell = document.createElement("div");
-      document.querySelector('[class*="LoadoutsPanel_playerModel"]').append(cell);
+      box.append(cell);
+      document.querySelector('[class*="LoadoutsPanel_abilities"]').before(box);
       props(cell, { slotIndex: 1, currentTalisman: null });
     });
     await page.locator('[data-mwi-scene-change="talisman"]').waitFor({ state: "attached" });
